@@ -1,0 +1,158 @@
+package com.lightcast.app;
+
+import android.app.*;
+import android.content.*;
+import android.hardware.display.*;
+import android.media.*;
+import android.media.projection.*;
+import android.os.*;
+import android.util.DisplayMetrics;
+import android.view.*;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
+
+public final class CastService extends Service {
+    static volatile boolean running;
+    static volatile String status="Ready";
+    private volatile boolean active;
+    private Thread worker;
+    private String control;
+    private MediaProjection projection;
+    private VirtualDisplay display;
+    private MediaCodec video,audio;
+    private Surface surface;
+    private AudioRecord record;
+    private HlsServer server;
+    private long startNs,firstVideoPts=Long.MIN_VALUE,videoOffset,audioFrames,audioOffset=-1,lastVideoUs,segmentStart=-1;
+    private boolean syncRequested,playIssued,withAudio;
+    private byte[] config=new byte[0];
+    private TsMuxer mux;
+
+    @Override public IBinder onBind(Intent i){return null;}
+    @Override public int onStartCommand(Intent i,int flags,int startId){
+        if(i!=null&&"stop".equals(i.getAction())){stopSelf();return START_NOT_STICKY;}
+        if(i==null||active)return START_NOT_STICKY;
+        control=i.getStringExtra("control");withAudio=i.getBooleanExtra("audio",false);int quality=i.getIntExtra("quality",1080);
+        Intent data=i.getParcelableExtra("data");int result=i.getIntExtra("result",Activity.RESULT_CANCELED);
+        NotificationManager nm=getSystemService(NotificationManager.class);nm.createNotificationChannel(new NotificationChannel("cast","Screen casting",NotificationManager.IMPORTANCE_LOW));
+        PendingIntent stop=PendingIntent.getService(this,1,new Intent(this,CastService.class).setAction("stop"),PendingIntent.FLAG_IMMUTABLE);
+        Notification notification=new Notification.Builder(this,"cast").setSmallIcon(android.R.drawable.ic_menu_view).setContentTitle("Casty").setContentText("Screen capture active").setOngoing(true).addAction(new Notification.Action.Builder(null,"Stop",stop).build()).build();
+        startForeground(1,notification,android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+        active=true;running=true;status="Starting screen capture...";
+        worker=new Thread(()->runCapture(result,data,quality),"lightcast-capture");worker.start();
+        return START_NOT_STICKY;
+    }
+    private void runCapture(int result,Intent data,int quality){
+        String failure=null;
+        try{
+            if(data==null||control==null)throw new IllegalArgumentException("Missing consent or receiver");
+            projection=getSystemService(MediaProjectionManager.class).getMediaProjection(result,data);
+            if(projection==null)throw new IllegalStateException("Screen capture permission unavailable");
+            projection.registerCallback(new MediaProjection.Callback(){@Override public void onStop(){active=false;stopSelf();}},new Handler(Looper.getMainLooper()));
+            server=new HlsServer(control);
+            DisplayMetrics dm=new DisplayMetrics();((WindowManager)getSystemService(WINDOW_SERVICE)).getDefaultDisplay().getRealMetrics(dm);
+            float scale=Math.min(1f,Math.min((quality*16f/9)/Math.max(dm.widthPixels,dm.heightPixels),(float)quality/Math.min(dm.widthPixels,dm.heightPixels)));
+            int w=Math.max(2,((int)(dm.widthPixels*scale)/2)*2),h=Math.max(2,((int)(dm.heightPixels*scale)/2)*2);
+            MediaFormat fmt=MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC,w,h);
+            fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+            fmt.setInteger(MediaFormat.KEY_BIT_RATE,quality==1080?6000000:3500000);fmt.setInteger(MediaFormat.KEY_FRAME_RATE,20);
+            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1);fmt.setInteger(MediaFormat.KEY_PROFILE,MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
+            fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES,0);
+            video=MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);video.configure(fmt,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);
+            surface=video.createInputSurface();video.start();
+            if(withAudio)setupAudio();
+            startNs=System.nanoTime();
+            display=projection.createVirtualDisplay("Casty",w,h,dm.densityDpi,DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,surface,null,null);
+            if(record!=null)record.startRecording();
+            status="Encoding "+w+" × "+h+"; preparing stream...";
+            while(active){
+                if(withAudio)feedAudio();
+                drainVideo();
+                if(withAudio)drainAudio();
+                if(!playIssued&&server.count()>=3){
+                    playIssued=true;String url=server.url();
+                    new Thread(()->{try{if(active){Dlna.play(control,url);if(active)status="Playback requested · "+w+" × "+h+(withAudio?" · AAC audio":" · video only");}}catch(Exception e){if(active){status="Receiver control failed: "+e.getMessage();active=false;stopSelf();}}},"lightcast-play").start();
+                }
+                Thread.sleep(4);
+            }
+        }catch(Exception e){failure="Capture failed: "+e.getClass().getSimpleName()+": "+e.getMessage();android.util.Log.e("Casty",failure,e);}
+        finally{
+            active=false;
+            if(display!=null)display.release();
+            if(record!=null){try{record.stop();}catch(Exception ignored){}record.release();}
+            releaseCodec(video);releaseCodec(audio);
+            if(surface!=null)surface.release();
+            if(projection!=null)try{projection.stop();}catch(Exception ignored){}
+            if(server!=null)server.close();
+            if(playIssued&&control!=null)try{Dlna.stop(control);}catch(Exception ignored){}
+            running=false;
+            if(failure!=null)status=failure;else if(!status.startsWith("Receiver control failed"))status="Stopped";
+            stopSelf();
+        }
+    }
+    private long nowUs(){return (System.nanoTime()-startNs)/1000;}
+    private void setupAudio()throws Exception{
+        AudioPlaybackCaptureConfiguration capture=new AudioPlaybackCaptureConfiguration.Builder(projection)
+            .addMatchingUsage(AudioAttributes.USAGE_MEDIA).addMatchingUsage(AudioAttributes.USAGE_GAME).addMatchingUsage(AudioAttributes.USAGE_UNKNOWN).build();
+        AudioFormat af=new AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(48000).setChannelMask(AudioFormat.CHANNEL_IN_STEREO).build();
+        int min=AudioRecord.getMinBufferSize(48000,AudioFormat.CHANNEL_IN_STEREO,AudioFormat.ENCODING_PCM_16BIT);
+        record=new AudioRecord.Builder().setAudioFormat(af).setBufferSizeInBytes(Math.max(16384,min*2)).setAudioPlaybackCaptureConfig(capture).build();
+        if(record.getState()!=AudioRecord.STATE_INITIALIZED)throw new IllegalStateException("Playback audio unavailable");
+        MediaFormat a=MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC,48000,2);
+        a.setInteger(MediaFormat.KEY_AAC_PROFILE,MediaCodecInfo.CodecProfileLevel.AACObjectLC);a.setInteger(MediaFormat.KEY_BIT_RATE,128000);a.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE,16384);
+        audio=MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);audio.configure(a,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);audio.start();
+    }
+    private final ByteBuffer pcm=ByteBuffer.allocateDirect(4096);
+    private byte[] pendingPcm;
+    private long pendingPts;
+    private void feedAudio(){
+        if(pendingPcm==null){
+            pcm.clear();int n=record.read(pcm,pcm.capacity(),AudioRecord.READ_NON_BLOCKING);
+            if(n<=0)return;
+            if(audioOffset<0)audioOffset=Math.max(0,nowUs()-(n/4L)*1000000/48000);
+            pendingPts=audioOffset+audioFrames*1000000/48000;audioFrames+=n/4;
+            pendingPcm=new byte[n];pcm.position(0);pcm.get(pendingPcm,0,n);
+        }
+        int i=audio.dequeueInputBuffer(0);if(i<0)return;
+        ByteBuffer buf=audio.getInputBuffer(i);if(buf==null)throw new IllegalStateException("Missing audio input buffer");
+        buf.clear();buf.put(pendingPcm);audio.queueInputBuffer(i,0,pendingPcm.length,pendingPts,0);pendingPcm=null;
+    }
+    private static byte[] bytes(ByteBuffer buffer,MediaCodec.BufferInfo info){ByteBuffer b=buffer.duplicate();b.position(info.offset);b.limit(info.offset+info.size);byte[] data=new byte[info.size];b.get(data);return data;}
+    private static byte[] copy(ByteBuffer b){if(b==null)return new byte[0];ByteBuffer v=b.duplicate();byte[] x=new byte[v.remaining()];v.get(x);return TsMuxer.annexB(x);}
+    private static byte[] concat(byte[] a,byte[] b){byte[] x=Arrays.copyOf(a,a.length+b.length);System.arraycopy(b,0,x,a.length,b.length);return x;}
+    private void drainVideo(){
+        MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
+        for(int n=0;n<12;n++){
+            int idx=video.dequeueOutputBuffer(info,0);
+            if(idx==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){MediaFormat f=video.getOutputFormat();config=concat(copy(f.getByteBuffer("csd-0")),copy(f.getByteBuffer("csd-1")));continue;}
+            if(idx<0)break;
+            try{
+                ByteBuffer b=video.getOutputBuffer(idx);if(b==null||info.size==0)continue;
+                byte[] data=TsMuxer.annexB(bytes(b,info));
+                if((info.flags&MediaCodec.BUFFER_FLAG_CODEC_CONFIG)!=0){config=data;continue;}
+                if(firstVideoPts==Long.MIN_VALUE){firstVideoPts=info.presentationTimeUs;videoOffset=Math.max(0,nowUs()-50000);}
+                long us=Math.max(lastVideoUs,info.presentationTimeUs-firstVideoPts+videoOffset);lastVideoUs=us;
+                boolean key=(info.flags&MediaCodec.BUFFER_FLAG_KEY_FRAME)!=0;
+                if(key&&(mux==null||us-segmentStart>=650000)){
+                    if(mux!=null)server.add((us-segmentStart)/1000000.0,mux.bytes());
+                    mux=new TsMuxer(withAudio);segmentStart=us;syncRequested=false;
+                }
+                if(mux!=null){mux.video(key?concat(config,data):data,us,key);
+                    if(!syncRequested&&us-segmentStart>=700000){Bundle p=new Bundle();p.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);video.setParameters(p);syncRequested=true;}
+                }
+            }finally{video.releaseOutputBuffer(idx,false);}
+        }
+    }
+    private void drainAudio(){
+        MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
+        for(int n=0;n<24;n++){
+            int idx=audio.dequeueOutputBuffer(info,0);
+            if(idx==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED)continue;
+            if(idx<0)break;
+            try{ByteBuffer b=audio.getOutputBuffer(idx);if(b!=null&&info.size>0&&(info.flags&MediaCodec.BUFFER_FLAG_CODEC_CONFIG)==0&&mux!=null&&info.presentationTimeUs>=segmentStart)mux.audio(bytes(b,info),info.presentationTimeUs);}
+            finally{audio.releaseOutputBuffer(idx,false);}
+        }
+    }
+    private static void releaseCodec(MediaCodec c){if(c!=null){try{c.stop();}catch(Exception ignored){}c.release();}}
+    @Override public void onDestroy(){active=false;super.onDestroy();}
+}

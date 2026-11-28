@@ -1,0 +1,79 @@
+package com.lightcast.app;
+
+import java.io.ByteArrayOutputStream;
+import java.util.Arrays;
+
+/** Minimal MPEG-TS writer: one AVC program, optional AAC-LC, 90 kHz clock. */
+final class TsMuxer {
+    private static final int PMT=0x100, VIDEO=0x101, AUDIO=0x102;
+    private final int[] cc=new int[8192];
+    private final ByteArrayOutputStream out=new ByteArrayOutputStream();
+    private final boolean audio;
+    TsMuxer(boolean audio){this.audio=audio;tables();}
+    byte[] bytes(){return out.toByteArray();}
+    void tables(){
+        section(0,new byte[]{0, (byte)0xb0,13,0,1,(byte)0xc1,0,0,0,1,(byte)0xe1,0});
+        ByteArrayOutputStream p=new ByteArrayOutputStream();
+        int length=13+(audio?10:5);
+        p.writeBytes(new byte[]{2,(byte)0xb0,(byte)length,0,1,(byte)0xc1,0,0,(byte)0xe1,1,(byte)0xf0,0,0x1b,(byte)0xe1,1,(byte)0xf0,0});
+        if(audio)p.writeBytes(new byte[]{0x0f,(byte)0xe1,2,(byte)0xf0,0});
+        section(PMT,p.toByteArray());
+    }
+    private void section(int pid,byte[] data){
+        int crc=0xffffffff;
+        for(byte b:data){crc^=(b&255)<<24;for(int i=0;i<8;i++)crc=(crc<<1)^((crc&0x80000000)!=0?0x04c11db7:0);}
+        ByteArrayOutputStream s=new ByteArrayOutputStream();s.write(0);s.writeBytes(data);
+        for(int i=24;i>=0;i-=8)s.write(crc>>>i);
+        packetize(pid,s.toByteArray(),-1,false);
+    }
+    void video(byte[] nal,long us,boolean key){pes(VIDEO,0xe0,nal,us,key);}
+    void audio(byte[] raw,long us){
+        int n=raw.length+7; if(n>8191)return;
+        byte[] adts=new byte[n];adts[0]=(byte)0xff;adts[1]=(byte)0xf1;
+        adts[2]=(byte)0x4c; // AAC-LC, 48 kHz, channel config high bit
+        adts[3]=(byte)(0x80|((n>>11)&3));adts[4]=(byte)(n>>3);adts[5]=(byte)(((n&7)<<5)|0x1f);adts[6]=(byte)0xfc;
+        System.arraycopy(raw,0,adts,7,raw.length);pes(AUDIO,0xc0,adts,us,false);
+    }
+    private void pes(int pid,int stream,byte[] data,long us,boolean key){
+        long pts=Math.max(0,us)*90/1000+90000;
+        int n=data.length+8;if(pid==VIDEO||n>65535)n=0;
+        ByteArrayOutputStream pes=new ByteArrayOutputStream(data.length+14);
+        pes.writeBytes(new byte[]{0,0,1,(byte)stream,(byte)(n>>8),(byte)n,(byte)0x80,(byte)0x80,5,
+            (byte)(0x21|((pts>>29)&0x0e)),(byte)(pts>>22),(byte)(1|((pts>>14)&0xfe)),(byte)(pts>>7),(byte)(1|((pts<<1)&0xfe))});
+        pes.writeBytes(data);
+        packetize(pid,pes.toByteArray(),pid==VIDEO?pts:-1,key);
+    }
+    private void packetize(int pid,byte[] data,long pcr,boolean random){
+        int pos=0;
+        while(pos<data.length){
+            boolean first=pos==0;boolean clock=first&&pcr>=0;
+            int minAdapt=clock?8:0;
+            int count=Math.min(data.length-pos,184-minAdapt);
+            int adaptation=184-count;
+            byte[] packet=new byte[188];Arrays.fill(packet,(byte)0xff);
+            packet[0]=0x47;packet[1]=(byte)((first?0x40:0)|(pid>>8));packet[2]=(byte)pid;
+            packet[3]=(byte)((adaptation>0?0x30:0x10)|(cc[pid]++&15));
+            if(adaptation>0){
+                packet[4]=(byte)(adaptation-1);
+                if(adaptation>1){
+                    packet[5]=(byte)((clock?0x10:0)|(first&&random?0x40:0));
+                    if(clock){
+                        long t=pcr&0x1ffffffffL;
+                        packet[6]=(byte)(t>>25);packet[7]=(byte)(t>>17);packet[8]=(byte)(t>>9);packet[9]=(byte)(t>>1);packet[10]=(byte)(((t&1)<<7)|0x7e);packet[11]=0;
+                    }
+                }
+            }
+            System.arraycopy(data,pos,packet,4+adaptation,count);out.writeBytes(packet);pos+=count;
+        }
+    }
+    static byte[] annexB(byte[] input){
+        if(input.length<4)return input;
+        if(input[0]==0&&input[1]==0&&(input[2]==1||(input[2]==0&&input[3]==1)))return input;
+        ByteArrayOutputStream out=new ByteArrayOutputStream();int pos=0;
+        while(pos+4<=input.length){int n=((input[pos]&255)<<24)|((input[pos+1]&255)<<16)|((input[pos+2]&255)<<8)|(input[pos+3]&255);pos+=4;
+            if(n<=0||n>input.length-pos)return input;
+            out.writeBytes(new byte[]{0,0,0,1});out.write(input,pos,n);pos+=n;
+        }
+        return pos==input.length?out.toByteArray():input;
+    }
+}

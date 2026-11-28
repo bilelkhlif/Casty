@@ -1,0 +1,72 @@
+package com.lightcast.app;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.media.projection.MediaProjectionManager;
+import android.os.Bundle;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.webkit.WebResourceRequest;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public class MainActivity extends Activity {
+    private static final int AUDIO=10, CAPTURE=11;
+    private volatile JSONArray devices=new JSONArray();
+    private volatile boolean scanning;
+    private String pendingControl;
+    private int pendingQuality;
+    private boolean pendingAudio;
+    private MediaProjectionManager manager;
+
+    @Override public void onCreate(Bundle b) {
+        super.onCreate(b);
+        manager=(MediaProjectionManager)getSystemService(MEDIA_PROJECTION_SERVICE);
+        WebView web=new WebView(this);
+        web.getSettings().setJavaScriptEnabled(true);
+        web.getSettings().setAllowFileAccess(false);
+        web.getSettings().setAllowContentAccess(false);
+        web.setWebViewClient(new WebViewClient(){
+            @Override public boolean shouldOverrideUrlLoading(WebView view,WebResourceRequest r){return true;}
+        });
+        web.addJavascriptInterface(new Bridge(),"Casty");
+        setContentView(web);
+        web.loadUrl("file:///android_asset/index.html");
+    }
+    private void askCapture(){startActivityForResult(manager.createScreenCaptureIntent(),CAPTURE);}
+    @Override public void onRequestPermissionsResult(int req,String[] p,int[] results){
+        super.onRequestPermissionsResult(req,p,results);
+        if(req==AUDIO){if(results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED)askCapture();else CastService.status="Audio permission denied. Disable audio or grant permission.";}
+    }
+    @Override protected void onActivityResult(int req,int result,Intent data){
+        super.onActivityResult(req,result,data);
+        if(req!=CAPTURE)return;
+        if(result!=RESULT_OK||data==null){CastService.status="Screen capture cancelled.";return;}
+        Intent i=new Intent(this,CastService.class);
+        i.putExtra("result",result).putExtra("data",data).putExtra("control",pendingControl).putExtra("quality",pendingQuality).putExtra("audio",pendingAudio);
+        try{startForegroundService(i);}catch(Exception e){CastService.status="Cannot start capture: "+e.getMessage();}
+    }
+    final class Bridge {
+        @JavascriptInterface public String state(){
+            try{return new JSONObject().put("devices",devices).put("scanning",scanning).put("running",CastService.running).put("status",CastService.status).toString();}
+            catch(Exception e){return "{}";}
+        }
+        @JavascriptInterface public void discover(){
+            if(scanning||CastService.running)return;
+            scanning=true;CastService.status="Searching local network...";
+            new Thread(()->{try{devices=Dlna.discover(MainActivity.this);CastService.status=devices.length()==0?"No renderer found. Open DLNA DMR and check Wi-Fi.":"Receiver discovered.";}
+            catch(Exception e){CastService.status="Discovery failed: "+e.getMessage();}finally{scanning=false;}},"ssdp").start();
+        }
+        @JavascriptInterface public void start(String control,int quality,boolean audio){
+            boolean found=false;JSONArray snapshot=devices;
+            for(int n=0;n<snapshot.length();n++){JSONObject d=snapshot.optJSONObject(n);if(d!=null&&control.equals(d.optString("control")))found=true;}
+            if(!found||CastService.running)return;
+            runOnUiThread(()->{pendingControl=control;pendingQuality=quality==720?720:1080;pendingAudio=audio;
+                if(audio&&checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},AUDIO);else askCapture();});
+        }
+        @JavascriptInterface public void stop(){runOnUiThread(()->stopService(new Intent(MainActivity.this,CastService.class)));}
+    }
+}
