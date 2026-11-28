@@ -31,7 +31,7 @@ public class TsSmoke {
             for(int i=0;i<2000;i++){byte[] batch=TsPacer.nullBatch(clock.packets(bps));bytes+=batch.length;for(int p=0;p<batch.length;p+=188)require(batch[p]==0x47&&(batch[p+1]&31)==31&&(batch[p+2]&255)==255);}
             require(Math.abs(bytes*8-bps*10L)<188*8);
         }
-        for(int bps:new int[]{1000000,4500000,6000000,24000000}){
+        for(int bps:new int[]{1000000,4500000,6000000,8000000,10000000,12000000,18000000,24000000}){
             TsPacer turbo=new TsPacer(2_000_000L);long bytes=0;
             for(int i=0;i<5000;i++)bytes+=turbo.packets(bps)*188L;
             require(Math.abs(bytes*8-bps*10L)<188*8);
