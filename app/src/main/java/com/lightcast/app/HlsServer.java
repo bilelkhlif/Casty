@@ -23,24 +23,26 @@ final class HlsServer implements AutoCloseable {
     synchronized long queueMs(){long max=-1;long now=System.nanoTime();for(LiveClient client:liveClients){Chunk first=client.queue.peek();if(first!=null)max=Math.max(max,(now-first.enqueuedNs)/1000000);else max=Math.max(max,0);if(client.inFlight!=null)max=Math.max(max,(now-client.inFlight.enqueuedNs)/1000000);}return max;}
     private volatile int transportRate=3000000;
     private boolean requestKeyframe;
-    private long maxWriteMs;
+    private long maxWriteMs,maxPacingLateNs;
     void setTransportRate(int rate){transportRate=rate;}
     synchronized boolean consumeKeyframeRequest(){boolean result=requestKeyframe;requestKeyframe=false;return result;}
     private synchronized void recordWrite(long nanos){maxWriteMs=Math.max(maxWriteMs,nanos/1000000);}
+    private synchronized void recordLate(long nanos){maxPacingLateNs=Math.max(maxPacingLateNs,nanos);}
     private final ArrayList<LiveClient> liveClients=new ArrayList<>();
     private final ByteArrayOutputStream bootstrap=new ByteArrayOutputStream();
     private boolean ready,closed;
     private int connections,overflows,maxQueue;
     synchronized int currentQueue(){int max=0;for(LiveClient client:liveClients)max=Math.max(max,client.queue.size());return max;}
-    synchronized String diagnostics(){return "GETs "+connections+" · queue "+maxQueue+"/64 · drops "+overflows;}
+    synchronized String diagnostics(){return "GETs "+connections+" · queue "+maxQueue+"/64 · drops "+overflows+" · max socket write "+maxWriteMs+" ms · max pacing late "+(maxPacingLateNs/1000000)+" ms";}
     private static final class Chunk {final byte[] data;final long captureUs,enqueuedNs;Chunk(byte[] d,long c){data=d;captureUs=c;enqueuedNs=System.nanoTime();}}
     private static final class LiveClient { final Socket socket; boolean waiting; volatile Chunk inFlight; final ArrayBlockingQueue<Chunk> queue=new ArrayBlockingQueue<>(64); LiveClient(Socket s){socket=s;} }
     synchronized boolean liveReady(){return ready;}
     void publish(byte[] data,boolean key){publish(data,key,-1);}
     synchronized void publish(byte[] data,boolean key,long captureUs){
         if(data.length==0||closed)return;
-        if(key){bootstrap.reset();ready=true;}
-        if(ready){if(bootstrap.size()+data.length<=4*1024*1024)bootstrap.write(data,0,data.length);else{bootstrap.reset();ready=false;}}
+        if(key){if(!paced)bootstrap.reset();ready=true;}
+        if(!paced&&ready){if(bootstrap.size()+data.length<=4*1024*1024)bootstrap.write(data,0,data.length);else{bootstrap.reset();ready=false;}}
+        if(liveClients.isEmpty())return;
         Chunk chunk=new Chunk(data,captureUs);
         Iterator<LiveClient> it=liveClients.iterator();while(it.hasNext()){LiveClient client=it.next();if(client.waiting){if(!key)continue;client.waiting=false;}if(!client.queue.offer(chunk)){overflows++;it.remove();try{client.socket.close();}catch(IOException ignored){}}else maxQueue=Math.max(maxQueue,client.queue.size());}
     }
@@ -107,18 +109,20 @@ final class HlsServer implements AutoCloseable {
             long wait=next-System.nanoTime();if(wait>0)TimeUnit.NANOSECONDS.sleep(wait);
             long now=System.nanoTime();
             // Don't burst multiple missed ticks after a scheduler or network stall.
-            if(now-next>tickNs*2)next=now;
+            if(now-next>tickNs*2){recordLate(now-next);next=now;}
             int packets=clock.packets(transportRate);
-            byte[] batch=TsPacer.nullBatch(packets);
+            int limit=packets*188;
+            byte[] batch=clock.buffer(packets);
             int position=0;Chunk completed=null;
-            while(position<batch.length){
+            while(position<limit){
                 if(current==null){current=client.queue.poll();offset=0;client.inFlight=current;if(current==null)break;}
-                int count=Math.min(batch.length-position,current.data.length-offset);
+                int count=Math.min(limit-position,current.data.length-offset);
                 System.arraycopy(current.data,offset,batch,position,count);
                 position+=count;offset+=count;
                 if(offset==current.data.length){if(current.captureUs>=0)completed=current;current=null;offset=0;}
             }
-            long before=System.nanoTime();out.write(batch);out.flush();recordWrite(System.nanoTime()-before);if(completed!=null)recordSent(completed);client.inFlight=current;
+            TsPacer.fillNulls(batch,position,limit);
+            long before=System.nanoTime();out.write(batch,0,limit);out.flush();recordWrite(System.nanoTime()-before);if(completed!=null)recordSent(completed);client.inFlight=current;
             next+=tickNs;
         }
     }

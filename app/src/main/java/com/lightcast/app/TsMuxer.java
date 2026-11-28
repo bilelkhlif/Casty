@@ -8,6 +8,7 @@ final class TsMuxer {
     private static final int PMT=0x100, VIDEO=0x101, AUDIO=0x102;
     private final int[] cc;
     private final ByteArrayOutputStream out=new ByteArrayOutputStream();
+    private final byte[] packet=new byte[188];
     private final boolean audio,accessUnits;
     private final long pcrLead;
     TsMuxer(boolean audio,int[] continuity,int leadMs){this(audio,continuity,leadMs,false);}
@@ -97,7 +98,7 @@ final class TsMuxer {
             int minAdapt=clock?8:0;
             int count=Math.min(data.length-pos,184-minAdapt);
             int adaptation=184-count;
-            byte[] packet=new byte[188];Arrays.fill(packet,(byte)0xff);
+            Arrays.fill(packet,(byte)0xff);
             packet[0]=0x47;packet[1]=(byte)((first?0x40:0)|(pid>>8));packet[2]=(byte)pid;
             packet[3]=(byte)((adaptation>0?0x30:0x10)|(cc[pid]++&15));
             if(adaptation>0){

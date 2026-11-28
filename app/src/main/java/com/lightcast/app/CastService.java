@@ -39,6 +39,8 @@ public final class CastService extends Service {
     private final int[] continuity=new int[8192];
     private AudioRecord record;
     private HlsServer server;
+    private android.net.wifi.WifiManager.WifiLock wifiLock;
+    private final MediaCodec.BufferInfo videoInfo=new MediaCodec.BufferInfo();
     private long startNs,firstVideoPts=Long.MIN_VALUE,videoOffset,audioFrames,audioOffset=-1,lastVideoUs,segmentStart=-1;
     private boolean syncRequested,playIssued,withAudio;
     private byte[] config=new byte[0];
@@ -67,6 +69,10 @@ public final class CastService extends Service {
             if(projection==null)throw new IllegalStateException("Screen capture permission unavailable");
             projection.registerCallback(new MediaProjection.Callback(){@Override public void onStop(){active=false;stopSelf();}},new Handler(Looper.getMainLooper()));
             silentTrack=smooth&&!withAudio&&!videoOnly;
+            try{
+                android.net.wifi.WifiManager wifi=(android.net.wifi.WifiManager)getApplicationContext().getSystemService(WIFI_SERVICE);
+                if(wifi!=null){wifiLock=wifi.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF,"Casty:stream");wifiLock.setReferenceCounted(false);wifiLock.acquire();}
+            }catch(Exception e){android.util.Log.w("Casty","Wi-Fi performance lock unavailable",e);}
             server=new HlsServer(control,fast,direct,smooth,ultra,liveHint,turbo);
             WindowManager wm=(WindowManager)getSystemService(WINDOW_SERVICE);
             DisplayMetrics dm=new DisplayMetrics();wm.getDefaultDisplay().getRealMetrics(dm);
@@ -161,6 +167,7 @@ public final class CastService extends Service {
             if(surface!=null)surface.release();
             if(projection!=null)try{projection.stop();}catch(Exception ignored){}
             if(server!=null)server.close();
+            if(wifiLock!=null&&wifiLock.isHeld())try{wifiLock.release();}catch(Exception ignored){}
             if(playIssued&&control!=null)try{Dlna.stop(control);}catch(Exception ignored){}
             running=false;
             if(failure!=null)status=failure;else if(!status.startsWith("Receiver control failed"))status="Stopped";
@@ -211,7 +218,7 @@ public final class CastService extends Service {
     private static byte[] copy(ByteBuffer b){if(b==null)return new byte[0];ByteBuffer v=b.duplicate();byte[] x=new byte[v.remaining()];v.get(x);return TsMuxer.annexB(x);}
     private static byte[] concat(byte[] a,byte[] b){byte[] x=Arrays.copyOf(a,a.length+b.length);System.arraycopy(b,0,x,a.length,b.length);return x;}
     private void drainVideo(){
-        MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
+        MediaCodec.BufferInfo info=videoInfo;
         for(int n=0;n<12;n++){
             int idx=video.dequeueOutputBuffer(info,0);
             if(idx==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){MediaFormat f=video.getOutputFormat();config=concat(copy(f.getByteBuffer("csd-0")),copy(f.getByteBuffer("csd-1")));if(alpha)avcInfo=TsMuxer.describeSps(config);continue;}
@@ -229,11 +236,11 @@ public final class CastService extends Service {
                 if(lastFrameNs!=0)maxGapMs=Math.max(maxGapMs,(frameNs-lastFrameNs)/1000000);lastFrameNs=frameNs;framesSinceReport++;
                 if(key&&(mux==null||(!smooth&&us-segmentStart>=segmentUs))){
                     if(mux!=null&&!direct)server.add((us-segmentStart)/1000000.0,mux.bytes());
-                    mux=new TsMuxer(withAudio||silentTrack,continuity,alpha?receiverLead:ultra?90:smooth?180:0,alpha);segmentStart=us;syncRequested=false;
+                    mux=new TsMuxer(withAudio||silentTrack,continuity,alpha?receiverLead:ultra?90:smooth?180:0,alpha);segmentStart=us;syncRequested=false;lastTablesUs=us;
                     if(silentTrack)silentSamples=(us*48000L+999999)/1000000;
                 }
                 if(mux!=null){
-                    if(smooth&&(key||us-lastTablesUs>=(hybrid?80000:100000))){mux.tables();lastTablesUs=us;}
+                    if(smooth&&us!=lastTablesUs&&(key||us-lastTablesUs>=(hybrid?80000:100000))){mux.tables();lastTablesUs=us;}
                     mux.video(hybrid?TsMuxer.cleanAccessUnit(config,data,key):key?concat(config,data):data,us,key);
                     if(silentTrack){
                         long targetSamples=us*48000L/1000000;

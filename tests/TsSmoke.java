@@ -36,6 +36,15 @@ public class TsSmoke {
             for(int i=0;i<5000;i++)bytes+=turbo.packets(bps)*188L;
             require(Math.abs(bytes*8-bps*10L)<188*8);
         }
+        TsPacer reuse=new TsPacer(2_000_000L);
+        byte[] scratch=reuse.buffer(10);
+        java.util.Arrays.fill(scratch,(byte)0x2a);
+        require(reuse.buffer(8)==scratch);
+        TsPacer.fillNulls(scratch,188,8*188);
+        for(int i=0;i<188;i++)require(scratch[i]==0x2a);
+        for(int i=188;i<8*188;i+=188)require(scratch[i]==0x47&&(scratch[i+1]&31)==31&&(scratch[i+2]&255)==255);
+        require(scratch[8*188]==0x2a);
+        System.out.println("Turbo: reusable packet buffer and null tail alignment passed");
         System.out.println("Turbo: 2ms fractional packet pacing passed");
         TsMuxer av=new TsMuxer(true,new int[8192],180);
         av.video(new byte[]{0,0,0,1,0x65,1,2,3},0,true);

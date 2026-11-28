@@ -5,6 +5,7 @@ final class TsPacer {
     static final long TICK_NS=5_000_000L;
     private final long tickNs;
     private long credit;
+    private byte[] reusable=new byte[0];
     TsPacer(){this(TICK_NS);}
     TsPacer(long tickNs){if(tickNs<=0||tickNs>20_000_000L)throw new IllegalArgumentException("tick");this.tickNs=tickNs;}
     int packets(int bitsPerSecond){
@@ -13,9 +14,17 @@ final class TsPacer {
         long cost=188L*8*1_000_000_000L;
         int count=(int)(credit/cost);credit-=count*cost;return count;
     }
+    byte[] buffer(int packets){
+        int size=packets*188;
+        if(reusable.length<size)reusable=new byte[size];
+        return reusable;
+    }
+    static void fillNulls(byte[] out,int start,int end){
+        if(start<0||end<start||end>out.length||start%188!=0||end%188!=0)throw new IllegalArgumentException("TS alignment");
+        Arrays.fill(out,start,end,(byte)0xff);
+        for(int p=start;p<end;p+=188){out[p]=0x47;out[p+1]=0x1f;out[p+2]=(byte)0xff;out[p+3]=0x10;}
+    }
     static byte[] nullBatch(int packets){
-        byte[] out=new byte[packets*188];Arrays.fill(out,(byte)0xff);
-        for(int p=0;p<out.length;p+=188){out[p]=0x47;out[p+1]=0x1f;out[p+2]=(byte)0xff;out[p+3]=0x10;}
-        return out;
+        byte[] out=new byte[packets*188];fillNulls(out,0,out.length);return out;
     }
 }
