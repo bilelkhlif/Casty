@@ -49,7 +49,7 @@ public class TsSmoke {
         require(aud.length==nal.length+6&&aud[4]==9&&aud[5]==0x30);
         require(TsMuxer.withAud(aud)==aud);
         require(TsMuxer.describeSps(new byte[]{0,0,0,1,0x67,66,0x40,31}).equals("AVC constrained baseline L3.1"));
-        for(int lead:new int[]{20,30,40,50,60,90,120,180}){
+        for(int lead:new int[]{0,5,10,15,20,30,40,50,60,90,120,180}){
             TsMuxer opt=new TsMuxer(true,new int[8192],lead,true);
             opt.video(nal,0,true);byte[] stream=opt.takeBytes();boolean found=false;
             for(int i=0;i<stream.length;i+=188){
