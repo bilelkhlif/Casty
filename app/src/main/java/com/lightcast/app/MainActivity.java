@@ -19,7 +19,8 @@ public class MainActivity extends Activity {
     private volatile boolean scanning;
     private String pendingControl;
     private int pendingQuality;
-    private boolean pendingAudio;
+    private boolean pendingAudio,pendingFill;
+    private String pendingMode;
     private MediaProjectionManager manager;
 
     @Override public void onCreate(Bundle b) {
@@ -46,7 +47,7 @@ public class MainActivity extends Activity {
         if(req!=CAPTURE)return;
         if(result!=RESULT_OK||data==null){CastService.status="Screen capture cancelled.";return;}
         Intent i=new Intent(this,CastService.class);
-        i.putExtra("result",result).putExtra("data",data).putExtra("control",pendingControl).putExtra("quality",pendingQuality).putExtra("audio",pendingAudio);
+        i.putExtra("result",result).putExtra("data",data).putExtra("control",pendingControl).putExtra("quality",pendingQuality).putExtra("audio",pendingAudio).putExtra("mode",pendingMode).putExtra("fill",pendingFill);
         try{startForegroundService(i);}catch(Exception e){CastService.status="Cannot start capture: "+e.getMessage();}
     }
     final class Bridge {
@@ -66,11 +67,11 @@ public class MainActivity extends Activity {
             new Thread(()->{try{devices=Dlna.manual(MainActivity.this,address);CastService.status=devices.length()==0?"No renderer at this address. Check IP and DLNA DMR mode; try IP:port.":"Receiver connected. Tap Start screen mirroring.";}
             catch(Exception e){CastService.status="Manual discovery failed: "+e.getMessage();}finally{scanning=false;}},"manual-discovery").start();
         }
-        @JavascriptInterface public void start(String control,int quality,boolean audio){
+        @JavascriptInterface public void start(String control,int quality,boolean audio,String mode,boolean fill){
             boolean found=false;JSONArray snapshot=devices;
             for(int n=0;n<snapshot.length();n++){JSONObject d=snapshot.optJSONObject(n);if(d!=null&&control.equals(d.optString("control")))found=true;}
             if(!found||CastService.running)return;
-            runOnUiThread(()->{pendingControl=control;pendingQuality=quality==720?720:1080;pendingAudio=audio&&android.os.Build.VERSION.SDK_INT>=29;
+            runOnUiThread(()->{pendingControl=control;pendingQuality=quality==720?720:1080;pendingAudio=audio&&android.os.Build.VERSION.SDK_INT>=29;pendingMode=mode;pendingFill=fill;
                 if(pendingAudio&&checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},AUDIO);else askCapture();});
         }
         @JavascriptInterface public void stop(){runOnUiThread(()->stopService(new Intent(MainActivity.this,CastService.class)));}

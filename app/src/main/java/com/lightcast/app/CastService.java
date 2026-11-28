@@ -21,6 +21,10 @@ public final class CastService extends Service {
     private VirtualDisplay display;
     private MediaCodec video,audio;
     private Surface surface;
+    private ScreenCanvas canvas;
+    private boolean direct,fast,fill;
+    private long segmentUs;
+    private final int[] continuity=new int[8192];
     private AudioRecord record;
     private HlsServer server;
     private long startNs,firstVideoPts=Long.MIN_VALUE,videoOffset,audioFrames,audioOffset=-1,lastVideoUs,segmentStart=-1;
@@ -32,7 +36,7 @@ public final class CastService extends Service {
     @Override public int onStartCommand(Intent i,int flags,int startId){
         if(i!=null&&"stop".equals(i.getAction())){stopSelf();return START_NOT_STICKY;}
         if(i==null||active)return START_NOT_STICKY;
-        control=i.getStringExtra("control");withAudio=Build.VERSION.SDK_INT>=29&&i.getBooleanExtra("audio",false);int quality=i.getIntExtra("quality",1080);
+        control=i.getStringExtra("control");withAudio=Build.VERSION.SDK_INT>=29&&i.getBooleanExtra("audio",false);int quality=i.getIntExtra("quality",1080);String mode=i.getStringExtra("mode");direct="direct".equals(mode);fast=!"stable".equals(mode);fill=i.getBooleanExtra("fill",false);segmentUs=fast?250000:750000;
         Intent data=i.getParcelableExtra("data");int result=i.getIntExtra("result",Activity.RESULT_CANCELED);
         NotificationManager nm=getSystemService(NotificationManager.class);nm.createNotificationChannel(new NotificationChannel("cast","Screen casting",NotificationManager.IMPORTANCE_LOW));
         PendingIntent stop=PendingIntent.getService(this,1,new Intent(this,CastService.class).setAction("stop"),PendingIntent.FLAG_IMMUTABLE);
@@ -49,10 +53,11 @@ public final class CastService extends Service {
             projection=getSystemService(MediaProjectionManager.class).getMediaProjection(result,data);
             if(projection==null)throw new IllegalStateException("Screen capture permission unavailable");
             projection.registerCallback(new MediaProjection.Callback(){@Override public void onStop(){active=false;stopSelf();}},new Handler(Looper.getMainLooper()));
-            server=new HlsServer(control);
-            DisplayMetrics dm=new DisplayMetrics();((WindowManager)getSystemService(WINDOW_SERVICE)).getDefaultDisplay().getRealMetrics(dm);
-            float scale=Math.min(1f,Math.min((quality*16f/9)/Math.max(dm.widthPixels,dm.heightPixels),(float)quality/Math.min(dm.widthPixels,dm.heightPixels)));
-            int w=Math.max(2,((int)(dm.widthPixels*scale)/2)*2),h=Math.max(2,((int)(dm.heightPixels*scale)/2)*2);
+            server=new HlsServer(control,fast,direct);
+            WindowManager wm=(WindowManager)getSystemService(WINDOW_SERVICE);
+            DisplayMetrics dm=new DisplayMetrics();wm.getDefaultDisplay().getRealMetrics(dm);
+            int sourceW=dm.widthPixels,sourceH=dm.heightPixels;
+            final int w=quality==1080?1920:1280,h=quality==1080?1080:720;
             MediaFormat fmt=MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC,w,h);
             fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
             fmt.setInteger(MediaFormat.KEY_BIT_RATE,quality==1080?6000000:3500000);fmt.setInteger(MediaFormat.KEY_FRAME_RATE,20);
@@ -60,18 +65,31 @@ public final class CastService extends Service {
             if(Build.VERSION.SDK_INT>=29)fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES,0);
             video=MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);video.configure(fmt,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);
             surface=video.createInputSurface();video.start();
+            canvas=new ScreenCanvas(surface,w,h,sourceW,sourceH,fill);
             if(withAudio)setupAudio();
             startNs=System.nanoTime();
-            display=projection.createVirtualDisplay("Casty",w,h,dm.densityDpi,DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,surface,null,null);
+            display=projection.createVirtualDisplay("Casty",sourceW,sourceH,dm.densityDpi,DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,canvas.input(),null,null);
+            long nextRotationCheck=0;
             if(record!=null)record.startRecording();
             status="Encoding "+w+" × "+h+"; preparing stream...";
             while(active){
+                long now=System.nanoTime();
+                if(now>=nextRotationCheck){
+                    nextRotationCheck=now+250_000_000L;
+                    wm.getDefaultDisplay().getRealMetrics(dm);
+                    if(dm.widthPixels!=sourceW||dm.heightPixels!=sourceH){
+                        sourceW=dm.widthPixels;sourceH=dm.heightPixels;
+                        canvas.resize(sourceW,sourceH);display.resize(sourceW,sourceH,dm.densityDpi);
+                    }
+                }
                 if(withAudio)feedAudio();
                 drainVideo();
+                canvas.draw();
+                drainVideo();
                 if(withAudio)drainAudio();
-                if(!playIssued&&server.count()>=3){
+                if(!playIssued&&(direct?server.liveReady():server.count()>=3)){
                     playIssued=true;String url=server.url();
-                    new Thread(()->{try{if(active){Dlna.play(control,url);if(active)status="Playback requested · "+w+" × "+h+(withAudio?" · AAC audio":" · video only");}}catch(Exception e){if(active){status="Receiver control failed: "+e.getMessage();active=false;stopSelf();}}},"lightcast-play").start();
+                    new Thread(()->{try{if(active){Dlna.play(control,url,direct);if(active)status="Playback requested · "+w+" × "+h+(withAudio?" · AAC audio":" · video only");}}catch(Exception e){if(active){status="Receiver control failed: "+e.getMessage();active=false;stopSelf();}}},"lightcast-play").start();
                 }
                 Thread.sleep(4);
             }
@@ -80,6 +98,7 @@ public final class CastService extends Service {
             active=false;
             if(display!=null)display.release();
             if(record!=null){try{record.stop();}catch(Exception ignored){}record.release();}
+            if(canvas!=null)canvas.close();
             releaseCodec(video);releaseCodec(audio);
             if(surface!=null)surface.release();
             if(projection!=null)try{projection.stop();}catch(Exception ignored){}
@@ -133,12 +152,13 @@ public final class CastService extends Service {
                 if(firstVideoPts==Long.MIN_VALUE){firstVideoPts=info.presentationTimeUs;videoOffset=Math.max(0,nowUs()-50000);}
                 long us=Math.max(lastVideoUs,info.presentationTimeUs-firstVideoPts+videoOffset);lastVideoUs=us;
                 boolean key=(info.flags&MediaCodec.BUFFER_FLAG_KEY_FRAME)!=0;
-                if(key&&(mux==null||us-segmentStart>=650000)){
-                    if(mux!=null)server.add((us-segmentStart)/1000000.0,mux.bytes());
-                    mux=new TsMuxer(withAudio);segmentStart=us;syncRequested=false;
+                if(key&&(mux==null||us-segmentStart>=segmentUs)){
+                    if(mux!=null&&!direct)server.add((us-segmentStart)/1000000.0,mux.bytes());
+                    mux=new TsMuxer(withAudio,continuity);segmentStart=us;syncRequested=false;
                 }
                 if(mux!=null){mux.video(key?concat(config,data):data,us,key);
-                    if(!syncRequested&&us-segmentStart>=700000){Bundle p=new Bundle();p.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);video.setParameters(p);syncRequested=true;}
+                    if(direct)server.publish(mux.takeBytes(),key&&us==segmentStart);
+                    if(!syncRequested&&us-segmentStart>=segmentUs){Bundle p=new Bundle();p.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);video.setParameters(p);syncRequested=true;}
                 }
             }finally{video.releaseOutputBuffer(idx,false);}
         }
@@ -149,7 +169,7 @@ public final class CastService extends Service {
             int idx=audio.dequeueOutputBuffer(info,0);
             if(idx==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED)continue;
             if(idx<0)break;
-            try{ByteBuffer b=audio.getOutputBuffer(idx);if(b!=null&&info.size>0&&(info.flags&MediaCodec.BUFFER_FLAG_CODEC_CONFIG)==0&&mux!=null&&info.presentationTimeUs>=segmentStart)mux.audio(bytes(b,info),info.presentationTimeUs);}
+            try{ByteBuffer b=audio.getOutputBuffer(idx);if(b!=null&&info.size>0&&(info.flags&MediaCodec.BUFFER_FLAG_CODEC_CONFIG)==0&&mux!=null&&info.presentationTimeUs>=segmentStart){mux.audio(bytes(b,info),info.presentationTimeUs);if(direct)server.publish(mux.takeBytes(),false);}}
             finally{audio.releaseOutputBuffer(idx,false);}
         }
     }

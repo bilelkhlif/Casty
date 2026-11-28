@@ -6,10 +6,11 @@ import java.util.Arrays;
 /** Minimal MPEG-TS writer: one AVC program, optional AAC-LC, 90 kHz clock. */
 final class TsMuxer {
     private static final int PMT=0x100, VIDEO=0x101, AUDIO=0x102;
-    private final int[] cc=new int[8192];
+    private final int[] cc;
     private final ByteArrayOutputStream out=new ByteArrayOutputStream();
     private final boolean audio;
-    TsMuxer(boolean audio){this.audio=audio;tables();}
+    TsMuxer(boolean audio,int[] continuity){this.audio=audio;this.cc=continuity;tables();}
+    byte[] takeBytes(){byte[] b=out.toByteArray();out.reset();return b;}
     private static void append(ByteArrayOutputStream out,byte[] data){out.write(data,0,data.length);}
     byte[] bytes(){return out.toByteArray();}
     void tables(){
