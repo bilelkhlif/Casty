@@ -8,9 +8,10 @@ final class TsMuxer {
     private static final int PMT=0x100, VIDEO=0x101, AUDIO=0x102;
     private final int[] cc;
     private final ByteArrayOutputStream out=new ByteArrayOutputStream();
-    private final boolean audio;
+    private final boolean audio,accessUnits;
     private final long pcrLead;
-    TsMuxer(boolean audio,int[] continuity,int leadMs){this.audio=audio;this.cc=continuity;this.pcrLead=leadMs*90L;tables();}
+    TsMuxer(boolean audio,int[] continuity,int leadMs){this(audio,continuity,leadMs,false);}
+    TsMuxer(boolean audio,int[] continuity,int leadMs,boolean accessUnits){this.audio=audio;this.cc=continuity;this.pcrLead=leadMs*90L;this.accessUnits=accessUnits;tables();}
     byte[] takeBytes(){byte[] b=out.toByteArray();out.reset();return b;}
     private static void append(ByteArrayOutputStream out,byte[] data){out.write(data,0,data.length);}
     byte[] bytes(){return out.toByteArray();}
@@ -29,7 +30,14 @@ final class TsMuxer {
         for(int i=24;i>=0;i-=8)s.write(crc>>>i);
         packetize(pid,s.toByteArray(),-1,false);
     }
-    void video(byte[] nal,long us,boolean key){pes(VIDEO,0xe0,nal,us,key);}
+    void video(byte[] nal,long us,boolean key){pes(VIDEO,0xe0,accessUnits?withAud(nal):nal,us,key);}
+    // An AUD allows the receiver to recognize access-unit boundaries before the next picture.
+    static byte[] withAud(byte[] nal){
+        int first=nalHeader(nal,0);if(first>=0&&(nal[first]&31)==9)return nal;
+        ByteArrayOutputStream b=new ByteArrayOutputStream(nal.length+6);append(b,new byte[]{0,0,0,1,9,0x30});append(b,nal);return b.toByteArray();
+    }
+    private static int nalHeader(byte[] nal,int from){for(int i=from;i+3<nal.length;i++){if(nal[i]==0&&nal[i+1]==0){if(nal[i+2]==1)return i+3;if(i+4<nal.length&&nal[i+2]==0&&nal[i+3]==1)return i+4;}}return -1;}
+    static String describeSps(byte[] nal){for(int p=nalHeader(nal,0);p>=0;p=nalHeader(nal,p+1)){if((nal[p]&31)==7&&p+3<nal.length){int profile=nal[p+1]&255,flags=nal[p+2]&255,level=nal[p+3]&255;return "AVC "+(profile==66?((flags&0x40)!=0?"constrained baseline":"baseline"):"profile "+profile)+" L"+(level/10)+"."+(level%10);}}return "AVC SPS not detected";}
     void audio(byte[] raw,long us){
         int n=raw.length+7; if(n>8191)return;
         byte[] adts=new byte[n];adts[0]=(byte)0xff;adts[1]=(byte)0xf1;
@@ -39,9 +47,9 @@ final class TsMuxer {
     }
     private void pes(int pid,int stream,byte[] data,long us,boolean key){
         long pts=Math.max(0,us)*90/1000+90000;
-        int n=data.length+8;if(pid==VIDEO||n>65535)n=0;
+        int n=data.length+8;if((pid==VIDEO&&!accessUnits)||n>65535)n=0;
         ByteArrayOutputStream pes=new ByteArrayOutputStream(data.length+14);
-        append(pes,new byte[]{0,0,1,(byte)stream,(byte)(n>>8),(byte)n,(byte)0x80,(byte)0x80,5,
+        append(pes,new byte[]{0,0,1,(byte)stream,(byte)(n>>8),(byte)n,(byte)(accessUnits&&pid==VIDEO?0x84:0x80),(byte)0x80,5,
             (byte)(0x21|((pts>>29)&0x0e)),(byte)(pts>>22),(byte)(1|((pts>>14)&0xfe)),(byte)(pts>>7),(byte)(1|((pts<<1)&0xfe))});
         append(pes,data);
         packetize(pid,pes.toByteArray(),pid==VIDEO?Math.max(0,pts-pcrLead):-1,key);

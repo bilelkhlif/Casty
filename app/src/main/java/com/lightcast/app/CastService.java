@@ -25,9 +25,10 @@ public final class CastService extends Service {
     private MediaCodec video,audio;
     private Surface surface;
     private ScreenCanvas canvas;
-    private boolean direct,fast,fill,smooth,adaptive,ultra,liveHint;
+    private boolean direct,fast,fill,smooth,adaptive,ultra,liveHint,alpha;
     private int requestedFps,requestedMbps,activeFps,activeBitrate,initialBitrate;
-    private int badWindows,goodWindows;
+    private int badWindows,goodWindows,receiverLead;
+    private String avcInfo="waiting for SPS";
     private long lastTablesUs=-1,lastDiagnosticNs;
     private int framesSinceReport;
     private long lastFrameNs,maxGapMs;
@@ -47,7 +48,7 @@ public final class CastService extends Service {
     @Override public int onStartCommand(Intent i,int flags,int startId){
         if(i!=null&&"stop".equals(i.getAction())){stopSelf();return START_NOT_STICKY;}
         if(i==null||active)return START_NOT_STICKY;
-        control=i.getStringExtra("control");withAudio=Build.VERSION.SDK_INT>=29&&i.getBooleanExtra("audio",false);int quality=i.getIntExtra("quality",1080);String mode=i.getStringExtra("mode");liveHint="live".equals(mode);ultra=liveHint||"ultra".equals(mode);smooth=ultra||"smooth".equals(mode);direct=smooth||"direct".equals(mode);fast=!"stable".equals(mode);fill=i.getBooleanExtra("fill",false);segmentUs=smooth?1000000:fast?250000:750000;
+        control=i.getStringExtra("control");withAudio=Build.VERSION.SDK_INT>=29&&i.getBooleanExtra("audio",false);int quality=i.getIntExtra("quality",1080);String mode=i.getStringExtra("mode");alpha="alpha".equals(mode);liveHint=alpha||"live".equals(mode);receiverLead=Math.max(60,Math.min(180,i.getIntExtra("receiverLead",90)));ultra=liveHint||"ultra".equals(mode);smooth=ultra||"smooth".equals(mode);direct=smooth||"direct".equals(mode);fast=!"stable".equals(mode);fill=i.getBooleanExtra("fill",false);segmentUs=smooth?1000000:fast?250000:750000;
         requestedFps=i.getIntExtra("fps",smooth?25:20);requestedMbps=i.getIntExtra("mbps",0);adaptive=smooth&&i.getBooleanExtra("adaptive",false);
         Intent data=i.getParcelableExtra("data");int result=i.getIntExtra("result",Activity.RESULT_CANCELED);
         NotificationManager nm=getSystemService(NotificationManager.class);nm.createNotificationChannel(new NotificationChannel("cast","Screen casting",NotificationManager.IMPORTANCE_LOW));
@@ -91,6 +92,7 @@ public final class CastService extends Service {
                 server.setTransportRate(transportRate(activeBitrate));
             }
             fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1);fmt.setInteger(MediaFormat.KEY_PROFILE,MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
+            if(alpha){for(MediaCodecInfo.CodecProfileLevel pl:caps.profileLevels){if(pl.profile==MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline){fmt.setInteger(MediaFormat.KEY_PROFILE,pl.profile);break;}}}
             if(Build.VERSION.SDK_INT>=29)fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES,0);
             if(ultra){
                 fmt.setInteger(MediaFormat.KEY_PRIORITY,0);
@@ -143,7 +145,7 @@ public final class CastService extends Service {
                         double measured=framesSinceReport*1e9/(now-lastDiagnosticNs);
                         if(adaptive)adjustBitrate(measured);
                         encoderMs=ageCount==0?-1:ageSumUs/ageCount/1000;senderMs=server.senderMs();queueMs=server.queueMs();
-                        status=(liveHint?"DLNA live":ultra?"Direct ultra":smooth?"Direct smooth":direct?"Direct original":"HLS")+" · "+w+" × "+h+" · "+String.format(java.util.Locale.US,"%.1f / %d fps · %.1f Mbps",measured,activeFps,activeBitrate/1e6)+(activeFps<requestedFps?" (requested "+requestedFps+")":"")+" · max frame gap "+maxGapMs+" ms · "+server.diagnostics();
+                        status=(alpha?"AlphaSAT optimized":liveHint?"DLNA live":ultra?"Direct ultra":smooth?"Direct smooth":direct?"Direct original":"HLS")+" · "+w+" × "+h+" · "+String.format(java.util.Locale.US,"%.1f / %d fps · %.1f Mbps",measured,activeFps,activeBitrate/1e6)+(activeFps<requestedFps?" (requested "+requestedFps+")":"")+" · max frame gap "+maxGapMs+" ms · "+server.diagnostics();
                     }
                     lastDiagnosticNs=now;framesSinceReport=0;maxGapMs=0;ageSumUs=0;ageCount=0;
                 }
@@ -212,12 +214,12 @@ public final class CastService extends Service {
         MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
         for(int n=0;n<12;n++){
             int idx=video.dequeueOutputBuffer(info,0);
-            if(idx==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){MediaFormat f=video.getOutputFormat();config=concat(copy(f.getByteBuffer("csd-0")),copy(f.getByteBuffer("csd-1")));continue;}
+            if(idx==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){MediaFormat f=video.getOutputFormat();config=concat(copy(f.getByteBuffer("csd-0")),copy(f.getByteBuffer("csd-1")));if(alpha)avcInfo=TsMuxer.describeSps(config);continue;}
             if(idx<0)break;
             try{
                 ByteBuffer b=video.getOutputBuffer(idx);if(b==null||info.size==0)continue;
                 byte[] data=TsMuxer.annexB(bytes(b,info));
-                if((info.flags&MediaCodec.BUFFER_FLAG_CODEC_CONFIG)!=0){config=data;continue;}
+                if((info.flags&MediaCodec.BUFFER_FLAG_CODEC_CONFIG)!=0){config=data;if(alpha)avcInfo=TsMuxer.describeSps(config);continue;}
                 if(firstVideoPts==Long.MIN_VALUE){firstVideoPts=info.presentationTimeUs;videoOffset=Math.max(0,nowUs()-50000);}
                 long us=Math.max(lastVideoUs,info.presentationTimeUs-firstVideoPts+videoOffset);lastVideoUs=us;
                 boolean key=(info.flags&MediaCodec.BUFFER_FLAG_KEY_FRAME)!=0;
@@ -227,7 +229,7 @@ public final class CastService extends Service {
                 if(lastFrameNs!=0)maxGapMs=Math.max(maxGapMs,(frameNs-lastFrameNs)/1000000);lastFrameNs=frameNs;framesSinceReport++;
                 if(key&&(mux==null||(!smooth&&us-segmentStart>=segmentUs))){
                     if(mux!=null&&!direct)server.add((us-segmentStart)/1000000.0,mux.bytes());
-                    mux=new TsMuxer(withAudio||silentTrack,continuity,ultra?90:smooth?180:0);segmentStart=us;syncRequested=false;
+                    mux=new TsMuxer(withAudio||silentTrack,continuity,alpha?receiverLead:ultra?90:smooth?180:0,alpha);segmentStart=us;syncRequested=false;
                     if(silentTrack)silentSamples=(us*48000L+999999)/1000000;
                 }
                 if(mux!=null){

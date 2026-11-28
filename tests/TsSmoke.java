@@ -38,6 +38,27 @@ public class TsSmoke {
         byte[] avBytes=av.takeBytes();
         for(int p=0;p<avBytes.length;p+=188){int pid=((avBytes[p+1]&31)<<8)|(avBytes[p+2]&255);if(pid==0x102)audioSeen=true;}
         require(audioSeen);
+        byte[] nal={0,0,0,1,0x65,1,2,3};
+        byte[] aud=TsMuxer.withAud(nal);
+        require(aud.length==nal.length+6&&aud[4]==9&&aud[5]==0x30);
+        require(TsMuxer.withAud(aud)==aud);
+        require(TsMuxer.describeSps(new byte[]{0,0,0,1,0x67,66,0x40,31}).equals("AVC constrained baseline L3.1"));
+        for(int lead:new int[]{60,90,120,180}){
+            TsMuxer opt=new TsMuxer(true,new int[8192],lead,true);
+            opt.video(nal,0,true);byte[] stream=opt.takeBytes();boolean found=false;
+            for(int i=0;i<stream.length;i+=188){
+                int pid=((stream[i+1]&31)<<8)|(stream[i+2]&255);
+                if(pid!=0x101)continue;
+                int pos=i+5+(stream[i+4]&255);
+                require((stream[i+1]&0x40)!=0&&stream[pos]==0&&stream[pos+1]==0&&stream[pos+2]==1);
+                require(((stream[pos+4]&255)*256+(stream[pos+5]&255))==aud.length+8);
+                require((stream[pos+6]&4)!=0&&stream[pos+14+4]==9);
+                long pcr=((long)(stream[i+6]&255)<<25)|((long)(stream[i+7]&255)<<17)|((long)(stream[i+8]&255)<<9)|((long)(stream[i+9]&255)<<1)|((stream[i+10]&128)>>7);
+                require(pcr==90000-lead*90L);found=true;
+            }
+            require(found);
+        }
+        System.out.println("AlphaSAT: AUD, SPS diagnostics, bounded PES, alignment flag and PCR margins passed");
         System.out.println("Paced TS: 10s packet-rate accuracy and silent audio PID passed");
         System.out.println("TS smoke: packet alignment, continuity, PCR lead, 10s bitrate padding passed");
     }
