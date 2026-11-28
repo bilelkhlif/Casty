@@ -37,6 +37,42 @@ final class TsMuxer {
         ByteArrayOutputStream b=new ByteArrayOutputStream(nal.length+6);append(b,new byte[]{0,0,0,1,9,0x30});append(b,nal);return b.toByteArray();
     }
     private static int nalHeader(byte[] nal,int from){for(int i=from;i+3<nal.length;i++){if(nal[i]==0&&nal[i+1]==0){if(nal[i+2]==1)return i+3;if(i+4<nal.length&&nal[i+2]==0&&nal[i+3]==1)return i+4;}}return -1;}
+    // Keep a single leading AUD; avoid re-sending configuration NALs already present in
+    // an IDR access unit. Never rewrite coded slice data or guess decoder restrictions.
+    static byte[] cleanAccessUnit(byte[] config,byte[] data,boolean key){
+        int first=nalHeader(data,0);
+        if(first<0)return key?join(config,data):data;
+        boolean sps=false,pps=false;
+        for(int h=first;h>=0;h=nalHeader(data,h+1)){
+            int type=data[h]&31;if(type==7)sps=true;if(type==8)pps=true;
+        }
+        ByteArrayOutputStream result=new ByteArrayOutputStream(data.length+config.length+6);
+        append(result,new byte[]{0,0,0,1,9,0x30});
+        if(key){
+            for(int h=nalHeader(config,0);h>=0;){
+                int next=nalHeader(config,h+1),end=nalEnd(config,next);
+                int type=config[h]&31;
+                if((type==7&&!sps)||(type==8&&!pps))appendNal(result,config,h,end);
+                h=next;
+            }
+        }
+        for(int h=first;h>=0;){
+            int next=nalHeader(data,h+1),end=nalEnd(data,next);
+            if((data[h]&31)!=9)appendNal(result,data,h,end);
+            h=next;
+        }
+        return result.toByteArray();
+    }
+    private static int nalEnd(byte[] bytes,int nextHeader){
+        if(nextHeader<0)return bytes.length;
+        int start=nextHeader-3;
+        if(start>0&&bytes[start-1]==0)start--;
+        return start;
+    }
+    private static void appendNal(ByteArrayOutputStream out,byte[] bytes,int start,int end){
+        if(end<=start)return;append(out,new byte[]{0,0,0,1});out.write(bytes,start,end-start);
+    }
+    private static byte[] join(byte[] a,byte[] b){ByteArrayOutputStream out=new ByteArrayOutputStream(a.length+b.length);append(out,a);append(out,b);return out.toByteArray();}
     static String describeSps(byte[] nal){for(int p=nalHeader(nal,0);p>=0;p=nalHeader(nal,p+1)){if((nal[p]&31)==7&&p+3<nal.length){int profile=nal[p+1]&255,flags=nal[p+2]&255,level=nal[p+3]&255;return "AVC "+(profile==66?((flags&0x40)!=0?"constrained baseline":"baseline"):"profile "+profile)+" L"+(level/10)+"."+(level%10);}}return "AVC SPS not detected";}
     void audio(byte[] raw,long us){
         int n=raw.length+7; if(n>8191)return;

@@ -58,6 +58,13 @@ public class TsSmoke {
             }
             require(found);
         }
+        byte[] cfg={0,0,0,1,0x67,66,0x40,31,0,0,1,0x68,12};
+        byte[] raw={0,0,1,9,0x30,0,0,0,1,0x67,66,0x40,31,0,0,1,0x68,12,0,0,1,9,0x30,0,0,1,0x65,10,11};
+        byte[] expected={0,0,0,1,9,0x30,0,0,0,1,0x67,66,0x40,31,0,0,0,1,0x68,12,0,0,0,1,0x65,10,11};
+        require(java.util.Arrays.equals(TsMuxer.cleanAccessUnit(cfg,raw,true),expected));
+        require(java.util.Arrays.equals(TsMuxer.cleanAccessUnit(cfg,new byte[]{0,0,1,0x65,10,11},true),expected));
+        require(java.util.Arrays.equals(TsMuxer.cleanAccessUnit(cfg,new byte[]{0,0,1,0x41,10,11},false),new byte[]{0,0,0,1,9,0x30,0,0,0,1,0x41,10,11}));
+        System.out.println("Hybrid: normalized AUD, deduplicated parameter sets, unchanged coded slices passed");
         System.out.println("AlphaSAT: AUD, SPS diagnostics, bounded PES, alignment flag and PCR margins passed");
         System.out.println("Paced TS: 10s packet-rate accuracy and silent audio PID passed");
         System.out.println("TS smoke: packet alignment, continuity, PCR lead, 10s bitrate padding passed");
