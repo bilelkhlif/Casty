@@ -53,7 +53,7 @@ public class MainActivity extends Activity {
     }
     final class Bridge {
         @JavascriptInterface public String state(){
-            try{return new JSONObject().put("devices",devices).put("scanning",scanning).put("running",CastService.running).put("internalAudioSupported",android.os.Build.VERSION.SDK_INT>=29).put("status",CastService.status).toString();}
+            try{return new JSONObject().put("devices",devices).put("scanning",scanning).put("running",CastService.running).put("internalAudioSupported",android.os.Build.VERSION.SDK_INT>=29).put("encoderMs",CastService.encoderMs).put("senderMs",CastService.senderMs).put("queueMs",CastService.queueMs).put("status",CastService.status).toString();}
             catch(Exception e){return "{}";}
         }
         @JavascriptInterface public void discover(){
