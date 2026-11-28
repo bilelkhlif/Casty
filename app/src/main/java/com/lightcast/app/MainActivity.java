@@ -60,6 +60,12 @@ public class MainActivity extends Activity {
             new Thread(()->{try{devices=Dlna.discover(MainActivity.this);CastService.status=devices.length()==0?"No renderer found. Open DLNA DMR and check Wi-Fi.":"Receiver discovered.";}
             catch(Exception e){CastService.status="Discovery failed: "+e.getMessage();}finally{scanning=false;}},"ssdp").start();
         }
+        @JavascriptInterface public void manual(String address){
+            if(scanning||CastService.running)return;
+            scanning=true;CastService.status="Searching receiver at "+address+"...";
+            new Thread(()->{try{devices=Dlna.manual(MainActivity.this,address);CastService.status=devices.length()==0?"No renderer at this address. Check IP and DLNA DMR mode; try IP:port.":"Receiver connected. Tap Start screen mirroring.";}
+            catch(Exception e){CastService.status="Manual discovery failed: "+e.getMessage();}finally{scanning=false;}},"manual-discovery").start();
+        }
         @JavascriptInterface public void start(String control,int quality,boolean audio){
             boolean found=false;JSONArray snapshot=devices;
             for(int n=0;n<snapshot.length();n++){JSONObject d=snapshot.optJSONObject(n);if(d!=null&&control.equals(d.optString("control")))found=true;}

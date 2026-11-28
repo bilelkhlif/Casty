@@ -12,15 +12,35 @@ import org.json.*;
 
 final class Dlna {
     private static final String AV="urn:schemas-upnp-org:service:AVTransport:1";
+    private static volatile android.net.Network wifiNetwork;
+    static android.net.Network wifi(Context context){
+        android.net.ConnectivityManager cm=(android.net.ConnectivityManager)context.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if(cm!=null)for(android.net.Network n:cm.getAllNetworks()){
+            android.net.NetworkCapabilities c=cm.getNetworkCapabilities(n);
+            if(c!=null&&c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI))return n;
+        }
+        return null;
+    }
+    private static HttpURLConnection connection(URL u)throws IOException{
+        android.net.Network n=wifiNetwork;
+        return (HttpURLConnection)(n==null?u.openConnection(Proxy.NO_PROXY):n.openConnection(u,Proxy.NO_PROXY));
+    }
     static JSONArray discover(Context context)throws Exception{
+        wifiNetwork=wifi(context);
+        if(wifiNetwork==null)throw new IOException("Connect your phone to Wi-Fi first.");
         WifiManager wifi=(WifiManager)context.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-        WifiManager.MulticastLock lock=wifi==null?null:wifi.createMulticastLock("lightcast");
+        WifiManager.MulticastLock lock=wifi==null?null:wifi.createMulticastLock("casty");
         if(lock!=null)lock.acquire();
         Set<String> locations=new LinkedHashSet<>();
-        try(DatagramSocket sock=new DatagramSocket()){
-            byte[] query=("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
-            sock.send(new DatagramPacket(query,query.length,InetAddress.getByName("239.255.255.250"),1900));
-            long end=System.currentTimeMillis()+3500;
+        try(DatagramSocket sock=new DatagramSocket(null)){
+            wifiNetwork.bindSocket(sock);
+            sock.bind(new InetSocketAddress(0));
+            String[] targets={"ssdp:all","upnp:rootdevice","urn:schemas-upnp-org:device:MediaRenderer:1","urn:schemas-upnp-org:service:AVTransport:1"};
+            for(String target:targets){
+                byte[] query=("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: "+target+"\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
+                sock.send(new DatagramPacket(query,query.length,InetAddress.getByName("239.255.255.250"),1900));
+            }
+            long end=System.currentTimeMillis()+4500;
             while(System.currentTimeMillis()<end){
                 sock.setSoTimeout((int)Math.max(1,end-System.currentTimeMillis()));
                 byte[] buf=new byte[8192];DatagramPacket p=new DatagramPacket(buf,buf.length);
@@ -28,24 +48,75 @@ final class Dlna {
                 String s=new String(p.getData(),0,p.getLength(),StandardCharsets.US_ASCII);
                 for(String line:s.split("\\r?\\n"))if(line.toLowerCase(Locale.ROOT).startsWith("location:")){
                     String location=line.substring(9).trim();
-                    try{URL u=new URL(location);if(u.getProtocol().equals("http")&&u.getHost().equals(p.getAddress().getHostAddress()))locations.add(location);}catch(Exception ignored){}
+                    try{
+                        URL u=new URL(location);
+                        if(u.getProtocol().equals("http"))locations.add(new URL("http",p.getAddress().getHostAddress(),u.getPort(),u.getFile()).toString());
+                    }catch(Exception ignored){}
                 }
             }
         }finally{if(lock!=null)lock.release();}
-        JSONArray result=new JSONArray();
-        for(String loc:locations)try{
-            URL url=new URL(loc);HttpURLConnection c=(HttpURLConnection)url.openConnection();
-            c.setConnectTimeout(2500);c.setReadTimeout(2500);c.setInstanceFollowRedirects(false);
-            DocumentBuilderFactory f=DocumentBuilderFactory.newInstance();f.setNamespaceAware(true);f.setExpandEntityReferences(false);f.setFeature("http://apache.org/xml/features/disallow-doctype-decl",true);
-            Document doc;try(InputStream in=c.getInputStream()){doc=f.newDocumentBuilder().parse(in);}finally{c.disconnect();}
-            NodeList list=doc.getElementsByTagNameNS("*","service");
-            for(int n=0;n<list.getLength();n++){Element e=(Element)list.item(n);if(!AV.equals(value(e,"serviceType")))continue;
-                URL control=new URL(url,value(e,"controlURL"));
-                if(!control.getHost().equals(url.getHost())||!control.getProtocol().equals("http"))continue;
-                result.put(new JSONObject().put("name",value(doc.getDocumentElement(),"friendlyName")).put("host",url.getHost()).put("control",control.toString()));break;
-            }
-        }catch(Exception ignored){}
+        JSONArray result=new JSONArray();Set<String> seen=new HashSet<>();
+        for(String loc:locations)try{JSONObject item=describe(loc,1800);if(item!=null&&seen.add(item.getString("control")))result.put(item);}catch(Exception e){android.util.Log.d("Casty","Description rejected: "+loc,e);}
         return result;
+    }
+    static JSONArray manual(Context context,String input)throws Exception{
+        wifiNetwork=wifi(context);
+        if(wifiNetwork==null)throw new IOException("Connect to Wi-Fi first.");
+        String[] parts=input.trim().split(":",-1);
+        if(parts.length>2||!parts[0].matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}"))throw new IOException("Enter a local IPv4 address, optionally :port.");
+        for(String octet:parts[0].split("\\."))if(Integer.parseInt(octet)>255)throw new IOException("Invalid IP address.");
+        InetAddress ip=InetAddress.getByName(parts[0]);
+        if(!ip.isSiteLocalAddress())throw new IOException("Enter a private LAN IPv4 address.");
+        String host=ip.getHostAddress();
+        List<Integer> ports=new ArrayList<>();
+        if(parts.length==2){
+            int p;try{p=Integer.parseInt(parts[1]);}catch(NumberFormatException e){throw new IOException("Invalid port.");}
+            if(p<1||p>65535)throw new IOException("Invalid port.");ports.add(p);
+        }else{
+            for(int p:new int[]{49160,49153,49152,80,8080,1900})ports.add(p);
+            for(int p=49152;p<=49231;p++)if(!ports.contains(p))ports.add(p);
+        }
+        java.util.concurrent.ExecutorService pool=java.util.concurrent.Executors.newFixedThreadPool(12);
+        java.util.concurrent.CompletionService<JSONObject> jobs=new java.util.concurrent.ExecutorCompletionService<>(pool);
+        try{
+            for(int p:ports)jobs.submit(()->{try{return describe("http://"+host+":"+p+"/description.xml",parts.length==2?2500:750);}catch(Exception e){return null;}});
+            long deadline=System.currentTimeMillis()+12000;
+            for(int i=0;i<ports.size();i++){
+                java.util.concurrent.Future<JSONObject> next=jobs.poll(Math.max(1,deadline-System.currentTimeMillis()),java.util.concurrent.TimeUnit.MILLISECONDS);
+                if(next==null)break;JSONObject item=next.get();if(item!=null)return new JSONArray().put(item);
+            }
+            return new JSONArray();
+        }finally{pool.shutdownNow();}
+    }
+    private static JSONObject describe(String loc,int timeout)throws Exception{
+        URL url=new URL(loc);HttpURLConnection c=connection(url);
+        c.setConnectTimeout(timeout);c.setReadTimeout(timeout);c.setInstanceFollowRedirects(false);
+        Document doc;
+        try{
+            if(c.getResponseCode()!=200)return null;
+            ByteArrayOutputStream data=new ByteArrayOutputStream();
+            try(InputStream in=c.getInputStream()){
+                byte[] buf=new byte[4096];int n;while((n=in.read(buf))!=-1){if(data.size()+n>131072)throw new IOException("Description too large");data.write(buf,0,n);}
+            }
+            byte[] raw=data.toByteArray();
+            String xml=new String(raw,StandardCharsets.UTF_8).replace("\\u0000","");
+            if(xml.toUpperCase(Locale.ROOT).contains("<!DOCTYPE"))throw new IOException("Unexpected XML declaration");
+            DocumentBuilderFactory f=DocumentBuilderFactory.newInstance();f.setNamespaceAware(true);f.setExpandEntityReferences(false);
+            try{f.setFeature("http://apache.org/xml/features/disallow-doctype-decl",true);}catch(javax.xml.parsers.ParserConfigurationException ignored){}
+            javax.xml.parsers.DocumentBuilder builder=f.newDocumentBuilder();
+            builder.setEntityResolver((publicId,systemId)->{throw new org.xml.sax.SAXException("External XML entities are disabled");});
+            doc=builder.parse(new ByteArrayInputStream(raw));
+        }finally{c.disconnect();}
+        NodeList list=doc.getElementsByTagNameNS("*","service");
+        for(int n=0;n<list.getLength();n++){
+            Element e=(Element)list.item(n);if(!AV.equals(value(e,"serviceType").trim()))continue;
+            String controlPath=value(e,"controlURL").trim();if(controlPath.isEmpty())continue;
+            URL control=new URL(url,controlPath);
+            if(!control.getHost().equals(url.getHost())||!control.getProtocol().equals("http"))continue;
+            String name=value(doc.getDocumentElement(),"friendlyName").trim();
+            return new JSONObject().put("name",name.isEmpty()?"DLNA Renderer":name).put("host",url.getHost()).put("control",control.toString());
+        }
+        return null;
     }
     private static String value(Element e,String name){NodeList list=e.getElementsByTagNameNS("*",name);return list.getLength()==0?"":list.item(0).getTextContent();}
     static String esc(String s){return s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;").replace("'","&apos;");}
@@ -57,7 +128,7 @@ final class Dlna {
     }
     static void stop(String control)throws Exception{soap(control,"Stop","<InstanceID>0</InstanceID>");}
     static void soap(String control,String action,String args)throws Exception{
-        HttpURLConnection c=(HttpURLConnection)new URL(control).openConnection();c.setConnectTimeout(5000);c.setReadTimeout(5000);c.setInstanceFollowRedirects(false);
+        HttpURLConnection c=connection(new URL(control));c.setConnectTimeout(5000);c.setReadTimeout(5000);c.setInstanceFollowRedirects(false);
         c.setRequestMethod("POST");c.setDoOutput(true);c.setRequestProperty("Content-Type","text/xml; charset=utf-8");c.setRequestProperty("SOAPAction","\""+AV+"#"+action+"\"");
         byte[] payload=("<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:"+action+" xmlns:u=\""+AV+"\">"+args+"</u:"+action+"></s:Body></s:Envelope>").getBytes(StandardCharsets.UTF_8);
         try{try(OutputStream out=c.getOutputStream()){out.write(payload);}int code=c.getResponseCode();if(code!=200)throw new IOException(action+" HTTP "+code);}finally{c.disconnect();}
