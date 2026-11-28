@@ -21,6 +21,7 @@ final class Dlna {
         }
         return null;
     }
+    static void bindWifi(DatagramSocket socket)throws IOException{android.net.Network n=wifiNetwork;if(n!=null)n.bindSocket(socket);}
     private static HttpURLConnection connection(URL u)throws IOException{
         android.net.Network n=wifiNetwork;
         return (HttpURLConnection)(n==null?u.openConnection(Proxy.NO_PROXY):n.openConnection(u,Proxy.NO_PROXY));
@@ -79,7 +80,7 @@ final class Dlna {
         java.util.concurrent.ExecutorService pool=java.util.concurrent.Executors.newFixedThreadPool(12);
         java.util.concurrent.CompletionService<JSONObject> jobs=new java.util.concurrent.ExecutorCompletionService<>(pool);
         try{
-            for(int p:ports)jobs.submit(()->{try{return describe("http://"+host+":"+p+"/description.xml",parts.length==2?2500:750);}catch(Exception e){return null;}});
+            for(int p:ports)jobs.submit(()->probeReceiver(host,p,parts.length==2?3500:900));
             long deadline=System.currentTimeMillis()+12000;
             for(int i=0;i<ports.size();i++){
                 java.util.concurrent.Future<JSONObject> next=jobs.poll(Math.max(1,deadline-System.currentTimeMillis()),java.util.concurrent.TimeUnit.MILLISECONDS);
@@ -87,6 +88,16 @@ final class Dlna {
             }
             return new JSONArray();
         }finally{pool.shutdownNow();}
+    }
+    private static JSONObject probeReceiver(String host,int port,int timeout){
+        String base="http://"+host+":"+port;
+        try{JSONObject item=describe(base+"/description.xml",timeout);if(item!=null)return item;}catch(Exception ignored){}
+        String control=base+"/_urn:schemas-upnp-org:service:AVTransport_control";
+        try{
+            String response=soapResponse(control,"GetTransportInfo","<InstanceID>0</InstanceID>",timeout);
+            if(!response.contains("GetTransportInfoResponse"))return null;
+            return new JSONObject().put("name","AlphaSAT / GX Renderer").put("host",host).put("control",control);
+        }catch(Exception e){android.util.Log.d("Casty","Direct control probe failed at "+host+":"+port,e);return null;}
     }
     private static JSONObject describe(String loc,int timeout)throws Exception{
         URL url=new URL(loc);HttpURLConnection c=connection(url);
@@ -127,10 +138,23 @@ final class Dlna {
         soap(control,"Play","<InstanceID>0</InstanceID><Speed>1</Speed>");
     }
     static void stop(String control)throws Exception{soap(control,"Stop","<InstanceID>0</InstanceID>");}
-    static void soap(String control,String action,String args)throws Exception{
-        HttpURLConnection c=connection(new URL(control));c.setConnectTimeout(5000);c.setReadTimeout(5000);c.setInstanceFollowRedirects(false);
+    static void soap(String control,String action,String args)throws Exception{soapResponse(control,action,args,5000);}
+    private static String soapResponse(String control,String action,String args,int timeout)throws Exception{
+        HttpURLConnection c=connection(new URL(control));c.setConnectTimeout(timeout);c.setReadTimeout(timeout);c.setInstanceFollowRedirects(false);
         c.setRequestMethod("POST");c.setDoOutput(true);c.setRequestProperty("Content-Type","text/xml; charset=utf-8");c.setRequestProperty("SOAPAction","\""+AV+"#"+action+"\"");
         byte[] payload=("<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:"+action+" xmlns:u=\""+AV+"\">"+args+"</u:"+action+"></s:Body></s:Envelope>").getBytes(StandardCharsets.UTF_8);
-        try{try(OutputStream out=c.getOutputStream()){out.write(payload);}int code=c.getResponseCode();if(code!=200)throw new IOException(action+" HTTP "+code);}finally{c.disconnect();}
+        c.setRequestProperty("Connection","close");
+        c.setRequestProperty("User-Agent","Casty UPnP/1.0");
+        c.setFixedLengthStreamingMode(payload.length);
+        try{
+            try(OutputStream out=c.getOutputStream()){out.write(payload);}
+            int code=c.getResponseCode();
+            if(code!=200)throw new IOException(action+" HTTP "+code);
+            try(InputStream in=c.getInputStream()){
+                ByteArrayOutputStream data=new ByteArrayOutputStream();byte[] buf=new byte[2048];int n;
+                while((n=in.read(buf))!=-1){if(data.size()+n>65536)throw new IOException("SOAP response too large");data.write(buf,0,n);}
+                return new String(data.toByteArray(),StandardCharsets.UTF_8);
+            }
+        }finally{c.disconnect();}
     }
 }
