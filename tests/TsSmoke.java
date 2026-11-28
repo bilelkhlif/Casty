@@ -36,6 +36,12 @@ public class TsSmoke {
             for(int i=0;i<5000;i++)bytes+=turbo.packets(bps)*188L;
             require(Math.abs(bytes*8-bps*10L)<188*8);
         }
+        TsPacer jitter=new TsPacer(2_000_000L);long pacedBytes=0;
+        // Simulate scheduler stalls while recovering all short missed ticks.
+        for(int i=0;i<1000;i++){pacedBytes+=jitter.packets(6000000,1)*188L;pacedBytes+=jitter.packets(6000000,4)*188L;}
+        require(Math.abs(pacedBytes*8-60000000L)<188*8);
+        require(TsPacer.boundedTicks(1)==1&&TsPacer.boundedTicks(3)==3&&TsPacer.boundedTicks(1000)==4);
+        System.out.println("Turbo: bounded jitter catch-up preserves rate for short stalls");
         TsPacer reuse=new TsPacer(2_000_000L);
         byte[] scratch=reuse.buffer(10);
         java.util.Arrays.fill(scratch,(byte)0x2a);

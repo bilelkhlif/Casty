@@ -23,17 +23,17 @@ final class HlsServer implements AutoCloseable {
     synchronized long queueMs(){long max=-1;long now=System.nanoTime();for(LiveClient client:liveClients){Chunk first=client.queue.peek();if(first!=null)max=Math.max(max,(now-first.enqueuedNs)/1000000);else max=Math.max(max,0);if(client.inFlight!=null)max=Math.max(max,(now-client.inFlight.enqueuedNs)/1000000);}return max;}
     private volatile int transportRate=3000000;
     private boolean requestKeyframe;
-    private long maxWriteMs,maxPacingLateNs;
+    private long maxWriteMs,maxPacingLateNs,catchupTicks,discardedTicks;
     void setTransportRate(int rate){transportRate=rate;}
     synchronized boolean consumeKeyframeRequest(){boolean result=requestKeyframe;requestKeyframe=false;return result;}
     private synchronized void recordWrite(long nanos){maxWriteMs=Math.max(maxWriteMs,nanos/1000000);}
-    private synchronized void recordLate(long nanos){maxPacingLateNs=Math.max(maxPacingLateNs,nanos);}
+    private synchronized void recordLate(long nanos,long recovered,long discarded){maxPacingLateNs=Math.max(maxPacingLateNs,nanos);catchupTicks+=recovered;discardedTicks+=discarded;}
     private final ArrayList<LiveClient> liveClients=new ArrayList<>();
     private final ByteArrayOutputStream bootstrap=new ByteArrayOutputStream();
     private boolean ready,closed;
     private int connections,overflows,maxQueue;
     synchronized int currentQueue(){int max=0;for(LiveClient client:liveClients)max=Math.max(max,client.queue.size());return max;}
-    synchronized String diagnostics(){return "GETs "+connections+" · queue "+maxQueue+"/64 · drops "+overflows+" · max socket write "+maxWriteMs+" ms · max pacing late "+(maxPacingLateNs/1000000)+" ms";}
+    synchronized String diagnostics(){return "GETs "+connections+" · queue "+maxQueue+"/64 · drops "+overflows+" · max socket write "+maxWriteMs+" ms · max pacing late "+(maxPacingLateNs/1000000)+" ms · recovered ticks "+catchupTicks+" · missed "+discardedTicks;}
     private static final class Chunk {final byte[] data;final long captureUs,enqueuedNs;Chunk(byte[] d,long c){data=d;captureUs=c;enqueuedNs=System.nanoTime();}}
     private static final class LiveClient { final Socket socket; boolean waiting; volatile Chunk inFlight; final ArrayBlockingQueue<Chunk> queue=new ArrayBlockingQueue<>(64); LiveClient(Socket s){socket=s;} }
     synchronized boolean liveReady(){return ready;}
@@ -108,9 +108,13 @@ final class HlsServer implements AutoCloseable {
         while(!client.socket.isClosed()&&!server.isClosed()){
             long wait=next-System.nanoTime();if(wait>0)TimeUnit.NANOSECONDS.sleep(wait);
             long now=System.nanoTime();
-            // Don't burst multiple missed ticks after a scheduler or network stall.
-            if(now-next>tickNs*2){recordLate(now-next);next=now;}
-            int packets=clock.packets(transportRate);
+            // Recover brief Android scheduling stalls without accumulating a large burst.
+            long late=Math.max(0,now-next);
+            long due=1+late/tickNs;
+            int ticks=TsPacer.boundedTicks(due);
+            if(due>1)recordLate(late,ticks-1,due-ticks);
+            int packets=clock.packets(transportRate,ticks);
+            if(due>ticks)next=now-(ticks-1L)*tickNs;
             int limit=packets*188;
             byte[] batch=clock.buffer(packets);
             int position=0;Chunk completed=null;
@@ -123,7 +127,7 @@ final class HlsServer implements AutoCloseable {
             }
             TsPacer.fillNulls(batch,position,limit);
             long before=System.nanoTime();out.write(batch,0,limit);out.flush();recordWrite(System.nanoTime()-before);if(completed!=null)recordSent(completed);client.inFlight=current;
-            next+=tickNs;
+            next+=ticks*tickNs;
         }
     }
     @Override public synchronized void close(){closed=true;for(LiveClient client:liveClients)try{client.socket.close();}catch(IOException ignored){}liveClients.clear();try{server.close();}catch(IOException ignored){}clients.shutdownNow();}
