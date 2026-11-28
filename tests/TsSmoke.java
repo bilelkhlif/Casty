@@ -70,6 +70,20 @@ public class TsSmoke {
         require(java.util.Arrays.equals(TsMuxer.cleanAccessUnit(cfg,raw,true),expected));
         require(java.util.Arrays.equals(TsMuxer.cleanAccessUnit(cfg,new byte[]{0,0,1,0x65,10,11},true),expected));
         require(java.util.Arrays.equals(TsMuxer.cleanAccessUnit(cfg,new byte[]{0,0,1,0x41,10,11},false),new byte[]{0,0,0,1,9,0x30,0,0,0,1,0x41,10,11}));
+        TsMuxer clockMux=new TsMuxer(false,new int[8192],0,true);
+        clockMux.video(nal,0,true);byte[] clockFrame=clockMux.takeBytes();
+        TsPacer.OutputClock recover=new TsPacer.OutputClock();
+        long start=1_000_000_000L;recover.process(clockFrame,start,6000000);
+        int videoPacket=-1;
+        for(int i=0;i<clockFrame.length;i+=188)if((clockFrame[i+1]&31)==1&&(clockFrame[i+2]&255)==1)videoPacket=i;
+        require(videoPacket>=0);
+        require(TsPacer.OutputClock.readPcr(clockFrame,videoPacket)==25_380_000L);
+        int cc0=clockFrame[videoPacket+3]&15;
+        byte[] idle=TsPacer.nullBatch(4);recover.process(idle,start+40_000_000L,6000000);
+        require((idle[1]&31)==1&&(idle[2]&255)==1&&(idle[3]&0x30)==0x20&&(idle[3]&15)==cc0);
+        require(TsPacer.OutputClock.readPcr(idle,0)>25_380_000L);
+        require((idle[189]&31)==31); // no extra clock packet needed within interval
+        System.out.println("Clock recovery: PCR restamp, idle packet insertion and continuity passed");
         System.out.println("Hybrid: normalized AUD, deduplicated parameter sets, unchanged coded slices passed");
         System.out.println("AlphaSAT: AUD, SPS diagnostics, bounded PES, alignment flag and PCR margins passed");
         System.out.println("Paced TS: 10s packet-rate accuracy and silent audio PID passed");
