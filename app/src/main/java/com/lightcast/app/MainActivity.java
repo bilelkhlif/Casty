@@ -51,7 +51,7 @@ public class MainActivity extends Activity {
     }
     final class Bridge {
         @JavascriptInterface public String state(){
-            try{return new JSONObject().put("devices",devices).put("scanning",scanning).put("running",CastService.running).put("status",CastService.status).toString();}
+            try{return new JSONObject().put("devices",devices).put("scanning",scanning).put("running",CastService.running).put("internalAudioSupported",android.os.Build.VERSION.SDK_INT>=29).put("status",CastService.status).toString();}
             catch(Exception e){return "{}";}
         }
         @JavascriptInterface public void discover(){
@@ -64,8 +64,8 @@ public class MainActivity extends Activity {
             boolean found=false;JSONArray snapshot=devices;
             for(int n=0;n<snapshot.length();n++){JSONObject d=snapshot.optJSONObject(n);if(d!=null&&control.equals(d.optString("control")))found=true;}
             if(!found||CastService.running)return;
-            runOnUiThread(()->{pendingControl=control;pendingQuality=quality==720?720:1080;pendingAudio=audio;
-                if(audio&&checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},AUDIO);else askCapture();});
+            runOnUiThread(()->{pendingControl=control;pendingQuality=quality==720?720:1080;pendingAudio=audio&&android.os.Build.VERSION.SDK_INT>=29;
+                if(pendingAudio&&checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},AUDIO);else askCapture();});
         }
         @JavascriptInterface public void stop(){runOnUiThread(()->stopService(new Intent(MainActivity.this,CastService.class)));}
     }

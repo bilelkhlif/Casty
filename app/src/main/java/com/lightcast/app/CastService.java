@@ -32,12 +32,12 @@ public final class CastService extends Service {
     @Override public int onStartCommand(Intent i,int flags,int startId){
         if(i!=null&&"stop".equals(i.getAction())){stopSelf();return START_NOT_STICKY;}
         if(i==null||active)return START_NOT_STICKY;
-        control=i.getStringExtra("control");withAudio=i.getBooleanExtra("audio",false);int quality=i.getIntExtra("quality",1080);
+        control=i.getStringExtra("control");withAudio=Build.VERSION.SDK_INT>=29&&i.getBooleanExtra("audio",false);int quality=i.getIntExtra("quality",1080);
         Intent data=i.getParcelableExtra("data");int result=i.getIntExtra("result",Activity.RESULT_CANCELED);
         NotificationManager nm=getSystemService(NotificationManager.class);nm.createNotificationChannel(new NotificationChannel("cast","Screen casting",NotificationManager.IMPORTANCE_LOW));
         PendingIntent stop=PendingIntent.getService(this,1,new Intent(this,CastService.class).setAction("stop"),PendingIntent.FLAG_IMMUTABLE);
         Notification notification=new Notification.Builder(this,"cast").setSmallIcon(android.R.drawable.ic_menu_view).setContentTitle("Casty").setContentText("Screen capture active").setOngoing(true).addAction(new Notification.Action.Builder(null,"Stop",stop).build()).build();
-        startForeground(1,notification,android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+        if(Build.VERSION.SDK_INT>=29)startForeground(1,notification,android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);else startForeground(1,notification);
         active=true;running=true;status="Starting screen capture...";
         worker=new Thread(()->runCapture(result,data,quality),"lightcast-capture");worker.start();
         return START_NOT_STICKY;
@@ -57,7 +57,7 @@ public final class CastService extends Service {
             fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
             fmt.setInteger(MediaFormat.KEY_BIT_RATE,quality==1080?6000000:3500000);fmt.setInteger(MediaFormat.KEY_FRAME_RATE,20);
             fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1);fmt.setInteger(MediaFormat.KEY_PROFILE,MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
-            fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES,0);
+            if(Build.VERSION.SDK_INT>=29)fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES,0);
             video=MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);video.configure(fmt,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);
             surface=video.createInputSurface();video.start();
             if(withAudio)setupAudio();

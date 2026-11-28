@@ -10,19 +10,20 @@ final class TsMuxer {
     private final ByteArrayOutputStream out=new ByteArrayOutputStream();
     private final boolean audio;
     TsMuxer(boolean audio){this.audio=audio;tables();}
+    private static void append(ByteArrayOutputStream out,byte[] data){out.write(data,0,data.length);}
     byte[] bytes(){return out.toByteArray();}
     void tables(){
         section(0,new byte[]{0, (byte)0xb0,13,0,1,(byte)0xc1,0,0,0,1,(byte)0xe1,0});
         ByteArrayOutputStream p=new ByteArrayOutputStream();
         int length=13+(audio?10:5);
-        p.writeBytes(new byte[]{2,(byte)0xb0,(byte)length,0,1,(byte)0xc1,0,0,(byte)0xe1,1,(byte)0xf0,0,0x1b,(byte)0xe1,1,(byte)0xf0,0});
-        if(audio)p.writeBytes(new byte[]{0x0f,(byte)0xe1,2,(byte)0xf0,0});
+        append(p,new byte[]{2,(byte)0xb0,(byte)length,0,1,(byte)0xc1,0,0,(byte)0xe1,1,(byte)0xf0,0,0x1b,(byte)0xe1,1,(byte)0xf0,0});
+        if(audio)append(p,new byte[]{0x0f,(byte)0xe1,2,(byte)0xf0,0});
         section(PMT,p.toByteArray());
     }
     private void section(int pid,byte[] data){
         int crc=0xffffffff;
         for(byte b:data){crc^=(b&255)<<24;for(int i=0;i<8;i++)crc=(crc<<1)^((crc&0x80000000)!=0?0x04c11db7:0);}
-        ByteArrayOutputStream s=new ByteArrayOutputStream();s.write(0);s.writeBytes(data);
+        ByteArrayOutputStream s=new ByteArrayOutputStream();s.write(0);append(s,data);
         for(int i=24;i>=0;i-=8)s.write(crc>>>i);
         packetize(pid,s.toByteArray(),-1,false);
     }
@@ -38,9 +39,9 @@ final class TsMuxer {
         long pts=Math.max(0,us)*90/1000+90000;
         int n=data.length+8;if(pid==VIDEO||n>65535)n=0;
         ByteArrayOutputStream pes=new ByteArrayOutputStream(data.length+14);
-        pes.writeBytes(new byte[]{0,0,1,(byte)stream,(byte)(n>>8),(byte)n,(byte)0x80,(byte)0x80,5,
+        append(pes,new byte[]{0,0,1,(byte)stream,(byte)(n>>8),(byte)n,(byte)0x80,(byte)0x80,5,
             (byte)(0x21|((pts>>29)&0x0e)),(byte)(pts>>22),(byte)(1|((pts>>14)&0xfe)),(byte)(pts>>7),(byte)(1|((pts<<1)&0xfe))});
-        pes.writeBytes(data);
+        append(pes,data);
         packetize(pid,pes.toByteArray(),pid==VIDEO?pts:-1,key);
     }
     private void packetize(int pid,byte[] data,long pcr,boolean random){
@@ -63,7 +64,7 @@ final class TsMuxer {
                     }
                 }
             }
-            System.arraycopy(data,pos,packet,4+adaptation,count);out.writeBytes(packet);pos+=count;
+            System.arraycopy(data,pos,packet,4+adaptation,count);append(out,packet);pos+=count;
         }
     }
     static byte[] annexB(byte[] input){
@@ -72,7 +73,7 @@ final class TsMuxer {
         ByteArrayOutputStream out=new ByteArrayOutputStream();int pos=0;
         while(pos+4<=input.length){int n=((input[pos]&255)<<24)|((input[pos+1]&255)<<16)|((input[pos+2]&255)<<8)|(input[pos+3]&255);pos+=4;
             if(n<=0||n>input.length-pos)return input;
-            out.writeBytes(new byte[]{0,0,0,1});out.write(input,pos,n);pos+=n;
+            append(out,new byte[]{0,0,0,1});out.write(input,pos,n);pos+=n;
         }
         return pos==input.length?out.toByteArray():input;
     }

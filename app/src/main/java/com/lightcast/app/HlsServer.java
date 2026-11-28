@@ -8,7 +8,7 @@ import java.util.concurrent.*;
 
 /** Memory-only HLS server, scoped to the selected receiver and one random session path. */
 final class HlsServer implements AutoCloseable {
-    record Segment(long id,double duration,byte[] data){}
+    static final class Segment { private final long id; private final double duration; private final byte[] data; Segment(long id,double duration,byte[] data){this.id=id;this.duration=duration;this.data=data;} long id(){return id;} double duration(){return duration;} byte[] data(){return data;} }
     private final ArrayDeque<Segment> segments=new ArrayDeque<>();
     private final ExecutorService clients=Executors.newFixedThreadPool(4);
     private final ServerSocket server;
