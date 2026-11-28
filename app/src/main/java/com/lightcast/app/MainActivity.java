@@ -72,7 +72,7 @@ public class MainActivity extends Activity {
             boolean found=false;JSONArray snapshot=devices;
             for(int n=0;n<snapshot.length();n++){JSONObject d=snapshot.optJSONObject(n);if(d!=null&&control.equals(d.optString("control")))found=true;}
             if(!found||CastService.running)return;
-            runOnUiThread(()->{pendingControl=control;pendingQuality=quality==480||quality==720?quality:1080;pendingFps=(fps==20||fps==25||fps==30||fps==50||fps==60)?fps:25;pendingMbps=Math.max(0,Math.min(8,mbps));pendingAdaptive=adaptive;pendingLead=Math.max(60,Math.min(180,receiverLead));pendingAudio=audio&&android.os.Build.VERSION.SDK_INT>=29;pendingMode=mode;pendingFill=fill;
+            runOnUiThread(()->{pendingControl=control;pendingQuality=quality==480||quality==720?quality:1080;pendingFps=(fps==20||fps==25||fps==30||fps==50||fps==60)?fps:25;pendingMbps=Math.max(0,Math.min(8,mbps));pendingAdaptive=adaptive;pendingLead=Math.max(20,Math.min(180,receiverLead));pendingAudio=audio&&android.os.Build.VERSION.SDK_INT>=29;pendingMode=mode;pendingFill=fill;
                 if(pendingAudio&&checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},AUDIO);else askCapture();});
         }
         @JavascriptInterface public void syncPlayer(){runOnUiThread(()->{if(CastService.running)startActivity(new Intent(MainActivity.this,SyncPlayerActivity.class));else CastService.status="Start mirroring before opening the sync player.";});}

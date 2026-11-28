@@ -16,7 +16,7 @@ final class HlsServer implements AutoCloseable {
     private final InetAddress receiver;
     private final InetAddress local;
     private long next;
-    private final boolean fast,direct,paced,ultra,liveHint;
+    private final boolean fast,direct,paced,ultra,liveHint,turbo;
     private volatile long lastSenderMs=-1,lastSenderNs;
     long senderMs(){return System.nanoTime()-lastSenderNs>3000000000L?-1:lastSenderMs;}
     private void recordSent(Chunk chunk){if(chunk.captureUs>=0){lastSenderMs=Math.max(0,System.nanoTime()/1000-chunk.captureUs)/1000;lastSenderNs=System.nanoTime();}}
@@ -46,8 +46,8 @@ final class HlsServer implements AutoCloseable {
     }
     private synchronized boolean register(LiveClient client){if(closed||liveClients.size()>=2)return false;if(paced){client.waiting=true;requestKeyframe=true;}else if(ready&&bootstrap.size()>0)client.queue.offer(new Chunk(bootstrap.toByteArray(),-1));liveClients.add(client);connections++;return true;}
     private synchronized void unregister(LiveClient client){liveClients.remove(client);}
-    HlsServer(String control,boolean fast,boolean direct,boolean paced,boolean ultra,boolean liveHint)throws Exception{
-        this.fast=fast;this.direct=direct;this.paced=paced;this.ultra=ultra;this.liveHint=liveHint;
+    HlsServer(String control,boolean fast,boolean direct,boolean paced,boolean ultra,boolean liveHint,boolean turbo)throws Exception{
+        this.fast=fast;this.direct=direct;this.paced=paced;this.ultra=ultra;this.liveHint=liveHint;this.turbo=turbo;
         URL url=new URL(control);receiver=InetAddress.getByName(url.getHost());
         local=Dlna.localAddress(receiver,url.getPort()==-1?80:url.getPort());
         if(local.isAnyLocalAddress()||local.isLoopbackAddress())throw new IOException("No local route to receiver");
@@ -100,13 +100,14 @@ final class HlsServer implements AutoCloseable {
         // Start at a freshly requested IDR, not a stale cached GOP.
         Chunk current=client.queue.poll(5,TimeUnit.SECONDS);if(current==null)return;client.inFlight=current;
         int offset=0;
-        TsPacer clock=new TsPacer();
+        long tickNs=turbo?2_000_000L:TsPacer.TICK_NS;
+        TsPacer clock=new TsPacer(tickNs);
         long next=System.nanoTime();
         while(!client.socket.isClosed()&&!server.isClosed()){
             long wait=next-System.nanoTime();if(wait>0)TimeUnit.NANOSECONDS.sleep(wait);
             long now=System.nanoTime();
             // Don't burst multiple missed ticks after a scheduler or network stall.
-            if(now-next>TsPacer.TICK_NS*2)next=now;
+            if(now-next>tickNs*2)next=now;
             int packets=clock.packets(transportRate);
             byte[] batch=TsPacer.nullBatch(packets);
             int position=0;Chunk completed=null;
@@ -118,7 +119,7 @@ final class HlsServer implements AutoCloseable {
                 if(offset==current.data.length){if(current.captureUs>=0)completed=current;current=null;offset=0;}
             }
             long before=System.nanoTime();out.write(batch);out.flush();recordWrite(System.nanoTime()-before);if(completed!=null)recordSent(completed);client.inFlight=current;
-            next+=TsPacer.TICK_NS;
+            next+=tickNs;
         }
     }
     @Override public synchronized void close(){closed=true;for(LiveClient client:liveClients)try{client.socket.close();}catch(IOException ignored){}liveClients.clear();try{server.close();}catch(IOException ignored){}clients.shutdownNow();}

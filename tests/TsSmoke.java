@@ -31,6 +31,12 @@ public class TsSmoke {
             for(int i=0;i<2000;i++){byte[] batch=TsPacer.nullBatch(clock.packets(bps));bytes+=batch.length;for(int p=0;p<batch.length;p+=188)require(batch[p]==0x47&&(batch[p+1]&31)==31&&(batch[p+2]&255)==255);}
             require(Math.abs(bytes*8-bps*10L)<188*8);
         }
+        for(int bps:new int[]{1000000,4500000,6000000,24000000}){
+            TsPacer turbo=new TsPacer(2_000_000L);long bytes=0;
+            for(int i=0;i<5000;i++)bytes+=turbo.packets(bps)*188L;
+            require(Math.abs(bytes*8-bps*10L)<188*8);
+        }
+        System.out.println("Turbo: 2ms fractional packet pacing passed");
         TsMuxer av=new TsMuxer(true,new int[8192],180);
         av.video(new byte[]{0,0,0,1,0x65,1,2,3},0,true);
         av.audio(new byte[]{0x21,0x10,0x04,0x60,(byte)0x8c,0x1c},0);
@@ -43,7 +49,7 @@ public class TsSmoke {
         require(aud.length==nal.length+6&&aud[4]==9&&aud[5]==0x30);
         require(TsMuxer.withAud(aud)==aud);
         require(TsMuxer.describeSps(new byte[]{0,0,0,1,0x67,66,0x40,31}).equals("AVC constrained baseline L3.1"));
-        for(int lead:new int[]{60,90,120,180}){
+        for(int lead:new int[]{20,30,40,50,60,90,120,180}){
             TsMuxer opt=new TsMuxer(true,new int[8192],lead,true);
             opt.video(nal,0,true);byte[] stream=opt.takeBytes();boolean found=false;
             for(int i=0;i<stream.length;i+=188){
