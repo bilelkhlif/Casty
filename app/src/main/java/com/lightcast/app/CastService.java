@@ -76,7 +76,7 @@ public final class CastService extends Service {
             }
             if(activeFps==0)throw new IllegalStateException("Encoder does not support this resolution; try 480p or 720p");
             int base=smooth?(quality==1080?4000000:quality==480?1000000:2000000):(quality==1080?6000000:quality==480?1500000:3500000);
-            int bitrate=requestedMbps>0?requestedMbps*1000000:(int)(base*Math.max(1.0,activeFps/(smooth?25.0:20.0)));
+            int bitrate=requestedMbps>0?requestedMbps*1000000:base;
             activeBitrate=initialBitrate=vc.getBitrateRange().clamp(Math.min(8000000,bitrate));
             fmt.setInteger(MediaFormat.KEY_BIT_RATE,activeBitrate);fmt.setInteger(MediaFormat.KEY_FRAME_RATE,activeFps);
             if(smooth){
