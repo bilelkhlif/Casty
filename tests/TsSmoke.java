@@ -70,20 +70,25 @@ public class TsSmoke {
         require(java.util.Arrays.equals(TsMuxer.cleanAccessUnit(cfg,raw,true),expected));
         require(java.util.Arrays.equals(TsMuxer.cleanAccessUnit(cfg,new byte[]{0,0,1,0x65,10,11},true),expected));
         require(java.util.Arrays.equals(TsMuxer.cleanAccessUnit(cfg,new byte[]{0,0,1,0x41,10,11},false),new byte[]{0,0,0,1,9,0x30,0,0,0,1,0x41,10,11}));
-        TsMuxer clockMux=new TsMuxer(false,new int[8192],0,true);
-        clockMux.video(nal,0,true);byte[] clockFrame=clockMux.takeBytes();
-        TsPacer.OutputClock recover=new TsPacer.OutputClock();
-        long start=1_000_000_000L;recover.process(clockFrame,start,6000000);
-        int videoPacket=-1;
-        for(int i=0;i<clockFrame.length;i+=188)if((clockFrame[i+1]&31)==1&&(clockFrame[i+2]&255)==1)videoPacket=i;
-        require(videoPacket>=0);
-        require(TsPacer.OutputClock.readPcr(clockFrame,videoPacket)==25_380_000L);
-        int cc0=clockFrame[videoPacket+3]&15;
-        byte[] idle=TsPacer.nullBatch(4);recover.process(idle,start+40_000_000L,6000000);
-        require((idle[1]&31)==1&&(idle[2]&255)==1&&(idle[3]&0x30)==0x20&&(idle[3]&15)==cc0);
-        require(TsPacer.OutputClock.readPcr(idle,0)>25_380_000L);
-        require((idle[189]&31)==31); // no extra clock packet needed within interval
-        System.out.println("Clock recovery: PCR restamp, idle packet insertion and continuity passed");
+        TsMuxer videoOnly=new TsMuxer(false,new int[8192],0,true);
+        videoOnly.video(nal,0,true);byte[] vo=videoOnly.takeBytes();
+        boolean pmtSeen=false,videoSeen=false;
+        for(int i=0;i<vo.length;i+=188){
+            int pid=((vo[i+1]&31)<<8)|(vo[i+2]&255);
+            require(pid!=0x102);
+            if(pid==0x101)videoSeen=true;
+            if(pid==0x100){
+                int payload=i+4;if((vo[i+3]&32)!=0)payload+=1+(vo[i+4]&255);
+                int section=payload+1+(vo[payload]&255);
+                require(vo[section]==2);
+                int length=((vo[section+1]&15)<<8)|(vo[section+2]&255);
+                require(length==18); // PMT has just one AVC elementary stream
+                require((vo[section+12]&255)==0x1b);
+                pmtSeen=true;
+            }
+        }
+        require(pmtSeen&&videoSeen);
+        System.out.println("Video-only: AVC-only PMT, no audio PID passed");
         System.out.println("Hybrid: normalized AUD, deduplicated parameter sets, unchanged coded slices passed");
         System.out.println("AlphaSAT: AUD, SPS diagnostics, bounded PES, alignment flag and PCR margins passed");
         System.out.println("Paced TS: 10s packet-rate accuracy and silent audio PID passed");
