@@ -22,7 +22,9 @@ public final class CastService extends Service {
     private MediaCodec video,audio;
     private Surface surface;
     private ScreenCanvas canvas;
-    private boolean direct,fast,fill,smooth;
+    private boolean direct,fast,fill,smooth,adaptive;
+    private int requestedFps,requestedMbps,activeFps,activeBitrate,initialBitrate;
+    private int badWindows,goodWindows;
     private long lastTablesUs=-1,lastDiagnosticNs;
     private int framesSinceReport;
     private long lastFrameNs,maxGapMs;
@@ -41,6 +43,7 @@ public final class CastService extends Service {
         if(i!=null&&"stop".equals(i.getAction())){stopSelf();return START_NOT_STICKY;}
         if(i==null||active)return START_NOT_STICKY;
         control=i.getStringExtra("control");withAudio=Build.VERSION.SDK_INT>=29&&i.getBooleanExtra("audio",false);int quality=i.getIntExtra("quality",1080);String mode=i.getStringExtra("mode");smooth="smooth".equals(mode);direct=smooth||"direct".equals(mode);fast=!"stable".equals(mode);fill=i.getBooleanExtra("fill",false);segmentUs=smooth?1000000:fast?250000:750000;
+        requestedFps=i.getIntExtra("fps",smooth?25:20);requestedMbps=i.getIntExtra("mbps",0);adaptive=smooth&&i.getBooleanExtra("adaptive",false);
         Intent data=i.getParcelableExtra("data");int result=i.getIntExtra("result",Activity.RESULT_CANCELED);
         NotificationManager nm=getSystemService(NotificationManager.class);nm.createNotificationChannel(new NotificationChannel("cast","Screen casting",NotificationManager.IMPORTANCE_LOW));
         PendingIntent stop=PendingIntent.getService(this,1,new Intent(this,CastService.class).setAction("stop"),PendingIntent.FLAG_IMMUTABLE);
@@ -61,28 +64,37 @@ public final class CastService extends Service {
             WindowManager wm=(WindowManager)getSystemService(WINDOW_SERVICE);
             DisplayMetrics dm=new DisplayMetrics();wm.getDefaultDisplay().getRealMetrics(dm);
             int sourceW=dm.widthPixels,sourceH=dm.heightPixels;
-            final int w=quality==1080?1920:1280,h=quality==1080?1080:720;
+            final int w=quality==1080?1920:quality==480?854:1280,h=quality==1080?1080:quality==480?480:720;
             MediaFormat fmt=MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC,w,h);
             fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            int bitrate=smooth?(quality==1080?4000000:2000000):(quality==1080?6000000:3500000);
-            fmt.setInteger(MediaFormat.KEY_BIT_RATE,bitrate);fmt.setInteger(MediaFormat.KEY_FRAME_RATE,smooth?25:20);
             video=MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+            MediaCodecInfo.CodecCapabilities caps=video.getCodecInfo().getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC);
+            MediaCodecInfo.VideoCapabilities vc=caps.getVideoCapabilities();
+            activeFps=0;
+            for(int candidate:new int[]{60,50,30,25,20}){
+                if(candidate<=requestedFps&&vc.areSizeAndRateSupported(w,h,candidate)){activeFps=candidate;break;}
+            }
+            if(activeFps==0)throw new IllegalStateException("Encoder does not support this resolution; try 480p or 720p");
+            int base=smooth?(quality==1080?4000000:quality==480?1000000:2000000):(quality==1080?6000000:quality==480?1500000:3500000);
+            int bitrate=requestedMbps>0?requestedMbps*1000000:(int)(base*Math.max(1.0,activeFps/(smooth?25.0:20.0)));
+            activeBitrate=initialBitrate=vc.getBitrateRange().clamp(Math.min(8000000,bitrate));
+            fmt.setInteger(MediaFormat.KEY_BIT_RATE,activeBitrate);fmt.setInteger(MediaFormat.KEY_FRAME_RATE,activeFps);
             if(smooth){
-                MediaCodecInfo.EncoderCapabilities ec=video.getCodecInfo().getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).getEncoderCapabilities();
+                MediaCodecInfo.EncoderCapabilities ec=caps.getEncoderCapabilities();
                 if(ec.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR))fmt.setInteger(MediaFormat.KEY_BITRATE_MODE,MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
-                rate=new TsRate(quality==1080?5500000:3000000,25);
+                rate=new TsRate(transportRate(activeBitrate),activeFps);
             }
             fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1);fmt.setInteger(MediaFormat.KEY_PROFILE,MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
             if(Build.VERSION.SDK_INT>=29)fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES,0);
             video.configure(fmt,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);
             surface=video.createInputSurface();video.start();
-            canvas=new ScreenCanvas(surface,w,h,sourceW,sourceH,fill,smooth?25:20);
+            canvas=new ScreenCanvas(surface,w,h,sourceW,sourceH,fill,activeFps);
             if(withAudio)setupAudio();
             startNs=System.nanoTime();
             display=projection.createVirtualDisplay("Casty",sourceW,sourceH,dm.densityDpi,DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,canvas.input(),null,null);
             long nextRotationCheck=0;
             if(record!=null)record.startRecording();
-            status="Encoding "+w+" × "+h+"; preparing stream...";
+            status="Encoding "+w+" × "+h+" @ "+activeFps+" FPS"+(activeFps<requestedFps?" (encoder fallback from "+requestedFps+")":"")+"; preparing stream...";
             while(active){
                 long now=System.nanoTime();
                 if(now>=nextRotationCheck){
@@ -102,11 +114,15 @@ public final class CastService extends Service {
                     playIssued=true;String url=server.url();
                     new Thread(()->{try{if(active){Dlna.play(control,url,direct);if(active)status="Playback requested · "+w+" × "+h+(withAudio?" · AAC audio":" · video only");}}catch(Exception e){if(active){status="Receiver control failed: "+e.getMessage();active=false;stopSelf();}}},"lightcast-play").start();
                 }
-                if(smooth&&playIssued&&now-lastDiagnosticNs>=2_000_000_000L){
-                    if(lastDiagnosticNs>0&&active)status="Direct smooth · "+w+" × "+h+" · "+String.format(java.util.Locale.US,"%.1f fps",framesSinceReport*1e9/(now-lastDiagnosticNs))+" · max frame gap "+maxGapMs+" ms · "+server.diagnostics();
+                if(direct&&playIssued&&now-lastDiagnosticNs>=2_000_000_000L){
+                    if(lastDiagnosticNs>0&&active){
+                        double measured=framesSinceReport*1e9/(now-lastDiagnosticNs);
+                        if(adaptive)adjustBitrate(measured);
+                        status=(smooth?"Direct smooth":"Direct original")+" · "+w+" × "+h+" · "+String.format(java.util.Locale.US,"%.1f / %d fps · %.1f Mbps",measured,activeFps,activeBitrate/1e6)+(activeFps<requestedFps?" (requested "+requestedFps+")":"")+" · max frame gap "+maxGapMs+" ms · "+server.diagnostics();
+                    }
                     lastDiagnosticNs=now;framesSinceReport=0;maxGapMs=0;
                 }
-                Thread.sleep(4);
+                Thread.sleep(activeFps>=50?1:4);
             }
         }catch(Exception e){failure="Capture failed: "+e.getClass().getSimpleName()+": "+e.getMessage();android.util.Log.e("Casty",failure,e);}
         finally{
@@ -122,6 +138,18 @@ public final class CastService extends Service {
             running=false;
             if(failure!=null)status=failure;else if(!status.startsWith("Receiver control failed"))status="Stopped";
             stopSelf();
+        }
+    }
+    private int transportRate(int videoRate){return videoRate+Math.max(1000000,videoRate/3)+(withAudio?192000:0);}
+    private void adjustBitrate(double measured){
+        boolean congested=server.currentQueue()>=8||measured<activeFps*0.85;
+        if(congested){badWindows++;goodWindows=0;}else{goodWindows++;badWindows=0;}
+        int target=activeBitrate;
+        if(badWindows>=2){target=Math.max(Math.min(initialBitrate,750000),(int)(activeBitrate*0.8));badWindows=0;}
+        else if(goodWindows>=5){target=Math.min(initialBitrate,(int)(activeBitrate*1.1));goodWindows=0;}
+        if(target!=activeBitrate){
+            try{Bundle p=new Bundle();p.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE,target);video.setParameters(p);activeBitrate=target;rate.setRate(transportRate(target));}
+            catch(Exception e){adaptive=false;android.util.Log.w("Casty","Adaptive bitrate unavailable",e);}
         }
     }
     private long nowUs(){return (System.nanoTime()-startNs)/1000;}

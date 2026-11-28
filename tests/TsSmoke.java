@@ -21,6 +21,11 @@ public class TsSmoke {
             }
         }
         require(Math.abs(total*8-30000000)<188*8);
+        for(int fps:new int[]{20,25,30,50,60}){
+            TsRate paced=new TsRate(5000000,fps);long sum=0;
+            for(int frame=0;frame<fps*2;frame++)sum+=paced.pad(new byte[188]).length;
+            require(Math.abs(sum*8-10000000)<188*8);
+        }
         System.out.println("TS smoke: packet alignment, continuity, PCR lead, 10s bitrate padding passed");
     }
 }

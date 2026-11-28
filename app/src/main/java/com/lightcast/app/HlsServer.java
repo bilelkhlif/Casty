@@ -21,6 +21,7 @@ final class HlsServer implements AutoCloseable {
     private final ByteArrayOutputStream bootstrap=new ByteArrayOutputStream();
     private boolean ready,closed;
     private int connections,overflows,maxQueue;
+    synchronized int currentQueue(){int max=0;for(LiveClient client:liveClients)max=Math.max(max,client.queue.size());return max;}
     synchronized String diagnostics(){return "GETs "+connections+" · queue "+maxQueue+"/64 · drops "+overflows;}
     private static final class LiveClient { final Socket socket; final ArrayBlockingQueue<byte[]> queue=new ArrayBlockingQueue<>(64); LiveClient(Socket s){socket=s;} }
     synchronized boolean liveReady(){return ready;}
