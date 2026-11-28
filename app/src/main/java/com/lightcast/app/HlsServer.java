@@ -16,25 +16,31 @@ final class HlsServer implements AutoCloseable {
     private final InetAddress receiver;
     private final InetAddress local;
     private long next;
-    private final boolean fast,direct;
+    private final boolean fast,direct,paced;
+    private volatile int transportRate=3000000;
+    private boolean requestKeyframe;
+    private long maxWriteMs;
+    void setTransportRate(int rate){transportRate=rate;}
+    synchronized boolean consumeKeyframeRequest(){boolean result=requestKeyframe;requestKeyframe=false;return result;}
+    private synchronized void recordWrite(long nanos){maxWriteMs=Math.max(maxWriteMs,nanos/1000000);}
     private final ArrayList<LiveClient> liveClients=new ArrayList<>();
     private final ByteArrayOutputStream bootstrap=new ByteArrayOutputStream();
     private boolean ready,closed;
     private int connections,overflows,maxQueue;
     synchronized int currentQueue(){int max=0;for(LiveClient client:liveClients)max=Math.max(max,client.queue.size());return max;}
     synchronized String diagnostics(){return "GETs "+connections+" · queue "+maxQueue+"/64 · drops "+overflows;}
-    private static final class LiveClient { final Socket socket; final ArrayBlockingQueue<byte[]> queue=new ArrayBlockingQueue<>(64); LiveClient(Socket s){socket=s;} }
+    private static final class LiveClient { final Socket socket; boolean waiting; final ArrayBlockingQueue<byte[]> queue=new ArrayBlockingQueue<>(64); LiveClient(Socket s){socket=s;} }
     synchronized boolean liveReady(){return ready;}
     synchronized void publish(byte[] data,boolean key){
         if(data.length==0||closed)return;
         if(key){bootstrap.reset();ready=true;}
         if(ready){if(bootstrap.size()+data.length<=4*1024*1024)bootstrap.write(data,0,data.length);else{bootstrap.reset();ready=false;}}
-        Iterator<LiveClient> it=liveClients.iterator();while(it.hasNext()){LiveClient client=it.next();if(!client.queue.offer(data)){overflows++;it.remove();try{client.socket.close();}catch(IOException ignored){}}else maxQueue=Math.max(maxQueue,client.queue.size());}
+        Iterator<LiveClient> it=liveClients.iterator();while(it.hasNext()){LiveClient client=it.next();if(client.waiting){if(!key)continue;client.waiting=false;}if(!client.queue.offer(data)){overflows++;it.remove();try{client.socket.close();}catch(IOException ignored){}}else maxQueue=Math.max(maxQueue,client.queue.size());}
     }
-    private synchronized boolean register(LiveClient client){if(closed||liveClients.size()>=2)return false;if(ready&&bootstrap.size()>0)client.queue.offer(bootstrap.toByteArray());liveClients.add(client);connections++;return true;}
+    private synchronized boolean register(LiveClient client){if(closed||liveClients.size()>=2)return false;if(paced){client.waiting=true;requestKeyframe=true;}else if(ready&&bootstrap.size()>0)client.queue.offer(bootstrap.toByteArray());liveClients.add(client);connections++;return true;}
     private synchronized void unregister(LiveClient client){liveClients.remove(client);}
-    HlsServer(String control,boolean fast,boolean direct)throws Exception{
-        this.fast=fast;this.direct=direct;
+    HlsServer(String control,boolean fast,boolean direct,boolean paced)throws Exception{
+        this.fast=fast;this.direct=direct;this.paced=paced;
         URL url=new URL(control);receiver=InetAddress.getByName(url.getHost());
         local=Dlna.localAddress(receiver,url.getPort()==-1?80:url.getPort());
         if(local.isAnyLocalAddress()||local.isLoopbackAddress())throw new IOException("No local route to receiver");
@@ -76,9 +82,34 @@ final class HlsServer implements AutoCloseable {
         OutputStream out=socket.getOutputStream();
         out.write(("HTTP/1.0 200 OK\r\nContent-Type: video/mp2t\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));out.flush();if(head)return;
         LiveClient client=new LiveClient(socket);if(!register(client))return;
-        try{while(!socket.isClosed()&&!server.isClosed()){
+        try{if(paced){servePaced(client,out);return;}while(!socket.isClosed()&&!server.isClosed()){
             byte[] data=client.queue.poll(5,TimeUnit.SECONDS);if(data==null)break;out.write(data);out.flush();
         }}catch(InterruptedException e){Thread.currentThread().interrupt();}finally{unregister(client);}
+    }
+    private void servePaced(LiveClient client,OutputStream out)throws IOException,InterruptedException{
+        // Start at a freshly requested IDR, not a stale cached GOP.
+        byte[] current=client.queue.poll(5,TimeUnit.SECONDS);if(current==null)return;
+        int offset=0;
+        TsPacer clock=new TsPacer();
+        long next=System.nanoTime();
+        while(!client.socket.isClosed()&&!server.isClosed()){
+            long wait=next-System.nanoTime();if(wait>0)TimeUnit.NANOSECONDS.sleep(wait);
+            long now=System.nanoTime();
+            // Don't burst multiple missed ticks after a scheduler or network stall.
+            if(now-next>TsPacer.TICK_NS*2)next=now;
+            int packets=clock.packets(transportRate);
+            byte[] batch=TsPacer.nullBatch(packets);
+            int position=0;
+            while(position<batch.length){
+                if(current==null){current=client.queue.poll();offset=0;if(current==null)break;}
+                int count=Math.min(batch.length-position,current.length-offset);
+                System.arraycopy(current,offset,batch,position,count);
+                position+=count;offset+=count;
+                if(offset==current.length){current=null;offset=0;}
+            }
+            long before=System.nanoTime();out.write(batch);out.flush();recordWrite(System.nanoTime()-before);
+            next+=TsPacer.TICK_NS;
+        }
     }
     @Override public synchronized void close(){closed=true;for(LiveClient client:liveClients)try{client.socket.close();}catch(IOException ignored){}liveClients.clear();try{server.close();}catch(IOException ignored){}clients.shutdownNow();}
 }

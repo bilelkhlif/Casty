@@ -28,7 +28,9 @@ public final class CastService extends Service {
     private long lastTablesUs=-1,lastDiagnosticNs;
     private int framesSinceReport;
     private long lastFrameNs,maxGapMs;
-    private TsRate rate;
+    private boolean silentTrack;
+    private long silentSamples;
+    private static final byte[] SILENT_AAC={(byte)0x21,0x10,0x04,0x60,(byte)0x8c,0x1c};
     private long segmentUs;
     private final int[] continuity=new int[8192];
     private AudioRecord record;
@@ -60,7 +62,8 @@ public final class CastService extends Service {
             projection=getSystemService(MediaProjectionManager.class).getMediaProjection(result,data);
             if(projection==null)throw new IllegalStateException("Screen capture permission unavailable");
             projection.registerCallback(new MediaProjection.Callback(){@Override public void onStop(){active=false;stopSelf();}},new Handler(Looper.getMainLooper()));
-            server=new HlsServer(control,fast,direct);
+            silentTrack=smooth&&!withAudio;
+            server=new HlsServer(control,fast,direct,smooth);
             WindowManager wm=(WindowManager)getSystemService(WINDOW_SERVICE);
             DisplayMetrics dm=new DisplayMetrics();wm.getDefaultDisplay().getRealMetrics(dm);
             int sourceW=dm.widthPixels,sourceH=dm.heightPixels;
@@ -82,7 +85,7 @@ public final class CastService extends Service {
             if(smooth){
                 MediaCodecInfo.EncoderCapabilities ec=caps.getEncoderCapabilities();
                 if(ec.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR))fmt.setInteger(MediaFormat.KEY_BITRATE_MODE,MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
-                rate=new TsRate(transportRate(activeBitrate),activeFps);
+                server.setTransportRate(transportRate(activeBitrate));
             }
             fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1);fmt.setInteger(MediaFormat.KEY_PROFILE,MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
             if(Build.VERSION.SDK_INT>=29)fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES,0);
@@ -106,6 +109,7 @@ public final class CastService extends Service {
                     }
                 }
                 if(withAudio)feedAudio();
+                if(smooth&&server.consumeKeyframeRequest()){Bundle p=new Bundle();p.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);video.setParameters(p);}
                 drainVideo();
                 canvas.draw();
                 drainVideo();
@@ -140,7 +144,7 @@ public final class CastService extends Service {
             stopSelf();
         }
     }
-    private int transportRate(int videoRate){return videoRate+Math.max(1000000,videoRate/3)+(withAudio?192000:0);}
+    private int transportRate(int videoRate){return videoRate+Math.max(1000000,videoRate/3)+(withAudio?192000:silentTrack?32000:0);}
     private void adjustBitrate(double measured){
         boolean congested=server.currentQueue()>=8||measured<activeFps*0.85;
         if(congested){badWindows++;goodWindows=0;}else{goodWindows++;badWindows=0;}
@@ -148,7 +152,7 @@ public final class CastService extends Service {
         if(badWindows>=2){target=Math.max(Math.min(initialBitrate,750000),(int)(activeBitrate*0.8));badWindows=0;}
         else if(goodWindows>=5){target=Math.min(initialBitrate,(int)(activeBitrate*1.1));goodWindows=0;}
         if(target!=activeBitrate){
-            try{Bundle p=new Bundle();p.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE,target);video.setParameters(p);activeBitrate=target;rate.setRate(transportRate(target));}
+            try{Bundle p=new Bundle();p.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE,target);video.setParameters(p);activeBitrate=target;server.setTransportRate(transportRate(target));}
             catch(Exception e){adaptive=false;android.util.Log.w("Casty","Adaptive bitrate unavailable",e);}
         }
     }
@@ -198,12 +202,18 @@ public final class CastService extends Service {
                 long frameNs=System.nanoTime();if(lastFrameNs!=0)maxGapMs=Math.max(maxGapMs,(frameNs-lastFrameNs)/1000000);lastFrameNs=frameNs;framesSinceReport++;
                 if(key&&(mux==null||(!smooth&&us-segmentStart>=segmentUs))){
                     if(mux!=null&&!direct)server.add((us-segmentStart)/1000000.0,mux.bytes());
-                    mux=new TsMuxer(withAudio,continuity,smooth?100:0);segmentStart=us;syncRequested=false;
+                    mux=new TsMuxer(withAudio||silentTrack,continuity,smooth?180:0);segmentStart=us;syncRequested=false;
+                    if(silentTrack)silentSamples=(us*48000L+999999)/1000000;
                 }
                 if(mux!=null){
                     if(smooth&&(key||us-lastTablesUs>=100000)){mux.tables();lastTablesUs=us;}
                     mux.video(key?concat(config,data):data,us,key);
-                    if(direct){byte[] payload=mux.takeBytes();server.publish(smooth?rate.pad(payload):payload,smooth?key:key&&us==segmentStart);}
+                    if(silentTrack){
+                        long targetSamples=us*48000L/1000000;
+                        if(targetSamples-silentSamples>4800)silentSamples=targetSamples;
+                        while(silentSamples<=targetSamples){mux.audio(SILENT_AAC,silentSamples*1000000L/48000);silentSamples+=1024;}
+                    }
+                    if(direct){byte[] payload=mux.takeBytes();server.publish(payload,smooth?key:key&&us==segmentStart);}
                     if(!smooth&&!syncRequested&&us-segmentStart>=segmentUs){Bundle p=new Bundle();p.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);video.setParameters(p);syncRequested=true;}
                 }
             }finally{video.releaseOutputBuffer(idx,false);}

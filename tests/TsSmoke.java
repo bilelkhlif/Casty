@@ -26,6 +26,19 @@ public class TsSmoke {
             for(int frame=0;frame<fps*2;frame++)sum+=paced.pad(new byte[188]).length;
             require(Math.abs(sum*8-10000000)<188*8);
         }
+        for(int bps:new int[]{1000000,3000000,5500000,10000000}){
+            TsPacer clock=new TsPacer();long bytes=0;
+            for(int i=0;i<2000;i++){byte[] batch=TsPacer.nullBatch(clock.packets(bps));bytes+=batch.length;for(int p=0;p<batch.length;p+=188)require(batch[p]==0x47&&(batch[p+1]&31)==31&&(batch[p+2]&255)==255);}
+            require(Math.abs(bytes*8-bps*10L)<188*8);
+        }
+        TsMuxer av=new TsMuxer(true,new int[8192],180);
+        av.video(new byte[]{0,0,0,1,0x65,1,2,3},0,true);
+        av.audio(new byte[]{0x21,0x10,0x04,0x60,(byte)0x8c,0x1c},0);
+        boolean audioSeen=false;
+        byte[] avBytes=av.takeBytes();
+        for(int p=0;p<avBytes.length;p+=188){int pid=((avBytes[p+1]&31)<<8)|(avBytes[p+2]&255);if(pid==0x102)audioSeen=true;}
+        require(audioSeen);
+        System.out.println("Paced TS: 10s packet-rate accuracy and silent audio PID passed");
         System.out.println("TS smoke: packet alignment, continuity, PCR lead, 10s bitrate padding passed");
     }
 }

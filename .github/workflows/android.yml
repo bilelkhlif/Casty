@@ -30,7 +30,7 @@ jobs:
       - name: MPEG-TS transport smoke test
         run: |
           mkdir -p /tmp/casty-ts
-          javac -d /tmp/casty-ts app/src/main/java/com/lightcast/app/TsMuxer.java app/src/main/java/com/lightcast/app/TsRate.java tests/TsSmoke.java
+          javac -d /tmp/casty-ts app/src/main/java/com/lightcast/app/TsMuxer.java app/src/main/java/com/lightcast/app/TsRate.java app/src/main/java/com/lightcast/app/TsPacer.java tests/TsSmoke.java
           java -cp /tmp/casty-ts com.lightcast.app.TsSmoke
       - name: Build and run unit tests
         run: gradle --no-daemon :app:assembleDebug :app:testDebugUnitTest
