@@ -1,10 +1,18 @@
-name: Deploy browser preview
+name: Deploy browser preview and Android APK
 on:
-  push:
+  workflow_run:
+    workflows: ["Build Android APK"]
+    types: [completed]
     branches: [main]
   workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful Android build run ID
+        required: true
+        type: string
 permissions:
   contents: read
+  actions: read
   pages: write
   id-token: write
 concurrency:
@@ -12,16 +20,33 @@ concurrency:
   cancel-in-progress: true
 jobs:
   deploy:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - name: Download compiled APK
+        uses: actions/download-artifact@v4
+        with:
+          name: Casty-Android
+          path: apk
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id || inputs.run_id }}
+      - name: Prepare website
+        run: |
+          mkdir -p site
+          cp -r app/src/main/assets/. site/
+          test -s apk/app-debug.apk
+          cp apk/app-debug.apk site/Casty.apk
+          touch site/.nojekyll
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: app/src/main/assets
+          path: site
       - name: Deploy
         id: deployment
         uses: actions/deploy-pages@v4
