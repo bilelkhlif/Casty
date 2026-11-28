@@ -1,0 +1,42 @@
+name: Publish Android APK release
+on:
+  workflow_run:
+    workflows: ["Build Android APK"]
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: android-release
+  cancel-in-progress: true
+jobs:
+  publish:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: Casty-Android
+          path: apk
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id }}
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          version=$(sed -n "s/.*versionName '\([^']*\)'.*/\1/p" app/build.gradle)
+          test -n "$version"
+          test -s apk/app-debug.apk
+          cp apk/app-debug.apk Casty.apk
+          tag="v$version-${SOURCE_SHA:0:7}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" Casty.apk --clobber
+          else
+            gh release create "$tag" Casty.apk --target "$SOURCE_SHA" --title "Casty $version" --notes "Experimental Android debug APK. Android 9+; internal audio requires Android 10+. Physical receiver compatibility is unverified." --latest
+          fi
