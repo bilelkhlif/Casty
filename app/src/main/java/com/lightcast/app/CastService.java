@@ -48,7 +48,7 @@ public final class CastService extends Service {
     @Override public int onStartCommand(Intent i,int flags,int startId){
         if(i!=null&&"stop".equals(i.getAction())){stopSelf();return START_NOT_STICKY;}
         if(i==null||active)return START_NOT_STICKY;
-        control=i.getStringExtra("control");withAudio=Build.VERSION.SDK_INT>=29&&i.getBooleanExtra("audio",false);int quality=i.getIntExtra("quality",1080);String mode=i.getStringExtra("mode");turbo=true;turboHeadroom=Math.max(3,Math.min(6,i.getIntExtra("turboHeadroom",3)));hybrid=turbo||"hybrid".equals(mode);alpha=hybrid||"alpha".equals(mode);liveHint=alpha||"live".equals(mode);receiverLead=Math.max(0,Math.min(180,i.getIntExtra("receiverLead",0)));ultra=liveHint||"ultra".equals(mode);smooth=ultra||"smooth".equals(mode);direct=smooth||"direct".equals(mode);fast=!"stable".equals(mode);fill=i.getBooleanExtra("fill",false);segmentUs=smooth?1000000:fast?250000:750000;
+        control=i.getStringExtra("control");withAudio=Build.VERSION.SDK_INT>=29&&i.getBooleanExtra("audio",false);int quality=i.getIntExtra("quality",1080);String mode=i.getStringExtra("mode");turbo=true;turboHeadroom=Math.max(3,Math.min(48,i.getIntExtra("turboHeadroom",3)));hybrid=turbo||"hybrid".equals(mode);alpha=hybrid||"alpha".equals(mode);liveHint=alpha||"live".equals(mode);receiverLead=Math.max(0,Math.min(180,i.getIntExtra("receiverLead",0)));ultra=liveHint||"ultra".equals(mode);smooth=ultra||"smooth".equals(mode);direct=smooth||"direct".equals(mode);fast=!"stable".equals(mode);fill=i.getBooleanExtra("fill",false);segmentUs=smooth?1000000:fast?250000:750000;
         requestedFps=i.getIntExtra("fps",smooth?25:20);requestedMbps=i.getIntExtra("mbps",0);adaptive=smooth&&i.getBooleanExtra("adaptive",false);
         Intent data=i.getParcelableExtra("data");int result=i.getIntExtra("result",Activity.RESULT_CANCELED);
         NotificationManager nm=getSystemService(NotificationManager.class);nm.createNotificationChannel(new NotificationChannel("cast","Screen casting",NotificationManager.IMPORTANCE_LOW));
@@ -168,7 +168,7 @@ public final class CastService extends Service {
         }
     }
     private static boolean ecSupportsCbr(MediaCodecInfo.CodecCapabilities caps){return caps.getEncoderCapabilities().isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);}
-    private int transportRate(int videoRate){return (turbo?Math.min(24000000,Math.max(4500000,videoRate*turboHeadroom)):ultra?Math.max(3500000,videoRate*2):videoRate+Math.max(1000000,videoRate/3))+(withAudio?192000:silentTrack?32000:0);}
+    private int transportRate(int videoRate){return (turbo?Math.min(96000000,Math.max(4500000,videoRate*turboHeadroom)):ultra?Math.max(3500000,videoRate*2):videoRate+Math.max(1000000,videoRate/3))+(withAudio?192000:silentTrack?32000:0);}
     private void adjustBitrate(double measured){
         boolean congested=server.currentQueue()>=8||measured<activeFps*0.85;
         if(congested){badWindows++;goodWindows=0;}else{goodWindows++;badWindows=0;}
