@@ -25,7 +25,7 @@ public final class CastService extends Service {
     private MediaCodec video,audio;
     private Surface surface;
     private ScreenCanvas canvas;
-    private boolean direct,fast,fill,smooth,adaptive,ultra,liveHint,alpha,hybrid,turbo;
+    private boolean direct,fast,fill,smooth,adaptive,ultra,liveHint,alpha,hybrid,turbo,optimal;
     private int requestedFps,requestedMbps,activeFps,activeBitrate,initialBitrate;
     private int badWindows,goodWindows,receiverLead;
     private String avcInfo="waiting for SPS";
@@ -48,7 +48,7 @@ public final class CastService extends Service {
     @Override public int onStartCommand(Intent i,int flags,int startId){
         if(i!=null&&"stop".equals(i.getAction())){stopSelf();return START_NOT_STICKY;}
         if(i==null||active)return START_NOT_STICKY;
-        control=i.getStringExtra("control");withAudio=Build.VERSION.SDK_INT>=29&&i.getBooleanExtra("audio",false);int quality=i.getIntExtra("quality",1080);String mode=i.getStringExtra("mode");turbo="turbo".equals(mode);hybrid=turbo||"hybrid".equals(mode);alpha=hybrid||"alpha".equals(mode);liveHint=alpha||"live".equals(mode);receiverLead=Math.max(0,Math.min(180,i.getIntExtra("receiverLead",90)));ultra=liveHint||"ultra".equals(mode);smooth=ultra||"smooth".equals(mode);direct=smooth||"direct".equals(mode);fast=!"stable".equals(mode);fill=i.getBooleanExtra("fill",false);segmentUs=smooth?1000000:fast?250000:750000;
+        control=i.getStringExtra("control");withAudio=Build.VERSION.SDK_INT>=29&&i.getBooleanExtra("audio",false);int quality=i.getIntExtra("quality",1080);String mode=i.getStringExtra("mode");optimal="optimal".equals(mode);turbo=optimal||"turbo".equals(mode);hybrid=turbo||"hybrid".equals(mode);alpha=hybrid||"alpha".equals(mode);liveHint=alpha||"live".equals(mode);receiverLead=Math.max(0,Math.min(180,i.getIntExtra("receiverLead",0)));ultra=liveHint||"ultra".equals(mode);smooth=ultra||"smooth".equals(mode);direct=smooth||"direct".equals(mode);fast=!"stable".equals(mode);fill=i.getBooleanExtra("fill",false);segmentUs=smooth?1000000:fast?250000:750000;
         requestedFps=i.getIntExtra("fps",smooth?25:20);requestedMbps=i.getIntExtra("mbps",0);adaptive=smooth&&i.getBooleanExtra("adaptive",false);
         Intent data=i.getParcelableExtra("data");int result=i.getIntExtra("result",Activity.RESULT_CANCELED);
         NotificationManager nm=getSystemService(NotificationManager.class);nm.createNotificationChannel(new NotificationChannel("cast","Screen casting",NotificationManager.IMPORTANCE_LOW));
@@ -67,7 +67,7 @@ public final class CastService extends Service {
             if(projection==null)throw new IllegalStateException("Screen capture permission unavailable");
             projection.registerCallback(new MediaProjection.Callback(){@Override public void onStop(){active=false;stopSelf();}},new Handler(Looper.getMainLooper()));
             silentTrack=smooth&&!withAudio;
-            server=new HlsServer(control,fast,direct,smooth,ultra,liveHint,turbo);
+            server=new HlsServer(control,fast,direct,smooth,ultra,liveHint,turbo,optimal);
             WindowManager wm=(WindowManager)getSystemService(WINDOW_SERVICE);
             DisplayMetrics dm=new DisplayMetrics();wm.getDefaultDisplay().getRealMetrics(dm);
             int sourceW=dm.widthPixels,sourceH=dm.heightPixels;
@@ -145,7 +145,7 @@ public final class CastService extends Service {
                         double measured=framesSinceReport*1e9/(now-lastDiagnosticNs);
                         if(adaptive)adjustBitrate(measured);
                         encoderMs=ageCount==0?-1:ageSumUs/ageCount/1000;senderMs=server.senderMs();queueMs=server.queueMs();
-                        status=(turbo?"AlphaSAT Turbo":hybrid?"AlphaSAT Hybrid":alpha?"AlphaSAT optimized":liveHint?"DLNA live":ultra?"Direct ultra":smooth?"Direct smooth":direct?"Direct original":"HLS")+" · "+w+" × "+h+" · "+String.format(java.util.Locale.US,"%.1f / %d fps · %.1f Mbps",measured,activeFps,activeBitrate/1e6)+(activeFps<requestedFps?" (requested "+requestedFps+")":"")+" · max frame gap "+maxGapMs+" ms · "+server.diagnostics()+(alpha?" · "+avcInfo+" · PCR margin "+receiverLead+" ms":"");
+                        status=(optimal?"AlphaSAT Optimal (experimental)":turbo?"AlphaSAT Turbo":hybrid?"AlphaSAT Hybrid":alpha?"AlphaSAT optimized":liveHint?"DLNA live":ultra?"Direct ultra":smooth?"Direct smooth":direct?"Direct original":"HLS")+" · "+w+" × "+h+" · "+String.format(java.util.Locale.US,"%.1f / %d fps · %.1f Mbps",measured,activeFps,activeBitrate/1e6)+(activeFps<requestedFps?" (requested "+requestedFps+")":"")+" · max frame gap "+maxGapMs+" ms · "+server.diagnostics()+(alpha?" · "+avcInfo+" · PCR margin "+receiverLead+" ms":"");
                     }
                     lastDiagnosticNs=now;framesSinceReport=0;maxGapMs=0;ageSumUs=0;ageCount=0;
                 }
