@@ -201,9 +201,11 @@ final class Dlna {
     }
     private static String value(Element e,String name){NodeList list=e.getElementsByTagNameNS("*",name);return list.getLength()==0?"":list.item(0).getTextContent();}
     static String esc(String s){return s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;").replace("'","&apos;");}
-    static void play(String control,String media,boolean direct)throws Exception{
+    // Sender-paced, non-seekable, transcoded live streaming resource.
+    static final String LIVE_FEATURES="DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=81100000000000000000000000000000";
+    static void play(String control,String media,boolean direct,boolean liveHint)throws Exception{
         try{stop(control);}catch(Exception ignored){}
-        String meta="<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\"><item id=\"1\" parentID=\"0\" restricted=\"1\"><dc:title>Casty</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo=\"http-get:*:"+(direct?"video/mp2t":"application/vnd.apple.mpegurl")+":*\">"+esc(media)+"</res></item></DIDL-Lite>";
+        String meta="<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\"><item id=\"1\" parentID=\"0\" restricted=\"1\"><dc:title>Casty</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo=\"http-get:*:"+(direct?"video/mp2t":"application/vnd.apple.mpegurl")+":"+(liveHint?LIVE_FEATURES:"*")+"\">"+esc(media)+"</res></item></DIDL-Lite>";
         soap(control,"SetAVTransportURI","<InstanceID>0</InstanceID><CurrentURI>"+esc(media)+"</CurrentURI><CurrentURIMetaData>"+esc(meta)+"</CurrentURIMetaData>");
         soap(control,"Play","<InstanceID>0</InstanceID><Speed>1</Speed>");
     }

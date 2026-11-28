@@ -16,7 +16,7 @@ final class HlsServer implements AutoCloseable {
     private final InetAddress receiver;
     private final InetAddress local;
     private long next;
-    private final boolean fast,direct,paced,ultra;
+    private final boolean fast,direct,paced,ultra,liveHint;
     private volatile long lastSenderMs=-1,lastSenderNs;
     long senderMs(){return System.nanoTime()-lastSenderNs>3000000000L?-1:lastSenderMs;}
     private void recordSent(Chunk chunk){if(chunk.captureUs>=0){lastSenderMs=Math.max(0,System.nanoTime()/1000-chunk.captureUs)/1000;lastSenderNs=System.nanoTime();}}
@@ -46,8 +46,8 @@ final class HlsServer implements AutoCloseable {
     }
     private synchronized boolean register(LiveClient client){if(closed||liveClients.size()>=2)return false;if(paced){client.waiting=true;requestKeyframe=true;}else if(ready&&bootstrap.size()>0)client.queue.offer(new Chunk(bootstrap.toByteArray(),-1));liveClients.add(client);connections++;return true;}
     private synchronized void unregister(LiveClient client){liveClients.remove(client);}
-    HlsServer(String control,boolean fast,boolean direct,boolean paced,boolean ultra)throws Exception{
-        this.fast=fast;this.direct=direct;this.paced=paced;this.ultra=ultra;
+    HlsServer(String control,boolean fast,boolean direct,boolean paced,boolean ultra,boolean liveHint)throws Exception{
+        this.fast=fast;this.direct=direct;this.paced=paced;this.ultra=ultra;this.liveHint=liveHint;
         URL url=new URL(control);receiver=InetAddress.getByName(url.getHost());
         local=Dlna.localAddress(receiver,url.getPort()==-1?80:url.getPort());
         if(local.isAnyLocalAddress()||local.isLoopbackAddress())throw new IOException("No local route to receiver");
@@ -88,7 +88,9 @@ final class HlsServer implements AutoCloseable {
         socket.setTcpNoDelay(true);
         if(ultra)socket.setSendBufferSize(16384);
         OutputStream out=socket.getOutputStream();
-        out.write(("HTTP/1.0 200 OK\r\nContent-Type: video/mp2t\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));out.flush();if(head)return;
+        String headers="HTTP/1.0 200 OK\r\nContent-Type: video/mp2t\r\nCache-Control: no-store\r\nConnection: close\r\n";
+        if(liveHint)headers+="transferMode.dlna.org: Streaming\r\ncontentFeatures.dlna.org: "+Dlna.LIVE_FEATURES+"\r\nAccept-Ranges: none\r\n";
+        out.write((headers+"\r\n").getBytes(StandardCharsets.US_ASCII));out.flush();if(head)return;
         LiveClient client=new LiveClient(socket);if(!register(client))return;
         try{if(paced){servePaced(client,out);return;}while(!socket.isClosed()&&!server.isClosed()){
             Chunk chunk=client.queue.poll(5,TimeUnit.SECONDS);if(chunk==null)break;client.inFlight=chunk;out.write(chunk.data);out.flush();recordSent(chunk);client.inFlight=null;
