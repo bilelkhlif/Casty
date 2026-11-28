@@ -75,6 +75,7 @@ public class MainActivity extends Activity {
             runOnUiThread(()->{pendingControl=control;pendingQuality=quality==480||quality==720?quality:1080;pendingFps=(fps==20||fps==25||fps==30||fps==50||fps==60)?fps:25;pendingMbps=Math.max(0,Math.min(8,mbps));pendingAdaptive=adaptive;pendingAudio=audio&&android.os.Build.VERSION.SDK_INT>=29;pendingMode=mode;pendingFill=fill;
                 if(pendingAudio&&checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},AUDIO);else askCapture();});
         }
+        @JavascriptInterface public void syncPlayer(){runOnUiThread(()->{if(CastService.running)startActivity(new Intent(MainActivity.this,SyncPlayerActivity.class));else CastService.status="Start mirroring before opening the sync player.";});}
         @JavascriptInterface public void stop(){runOnUiThread(()->stopService(new Intent(MainActivity.this,CastService.class)));}
     }
 }
