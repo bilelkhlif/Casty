@@ -21,20 +21,45 @@ final class Dlna {
         }
         return null;
     }
-    static void bindWifi(DatagramSocket socket)throws IOException{android.net.Network n=wifiNetwork;if(n!=null)n.bindSocket(socket);}
+    private static final java.util.concurrent.ConcurrentHashMap<String,InetAddress> localRoutes=new java.util.concurrent.ConcurrentHashMap<>();
+    static InetAddress localAddress(InetAddress receiver,int port)throws IOException{
+        InetAddress known=localRoutes.get(receiver.getHostAddress());
+        if(known!=null&&!known.isAnyLocalAddress()&&!known.isLoopbackAddress()){
+            try{if(NetworkInterface.getByInetAddress(known)!=null)return known;}catch(SocketException ignored){}
+        }
+        try(Socket s=openSocket(receiver.getHostAddress(),port,3500)){return s.getLocalAddress();}
+    }
+    private static Socket openSocket(String host,int port,int timeout)throws IOException{
+        Socket s=new Socket();
+        try{
+            s.connect(new InetSocketAddress(host,port),timeout);
+            return s;
+        }catch(IOException first){
+            try{s.close();}catch(IOException ignored){}
+            android.net.Network network=wifiNetwork;
+            if(network==null)throw first;
+            Socket fallback=new Socket();
+            try{
+                network.bindSocket(fallback);
+                fallback.connect(new InetSocketAddress(host,port),timeout);
+                return fallback;
+            }catch(IOException second){
+                try{fallback.close();}catch(IOException ignored){}
+                throw new IOException("Default route: "+first.getMessage()+"; Wi-Fi fallback: "+second.getMessage(),first);
+            }
+        }
+    }
     private static HttpURLConnection connection(URL u)throws IOException{
         android.net.Network n=wifiNetwork;
         return (HttpURLConnection)(n==null?u.openConnection(Proxy.NO_PROXY):n.openConnection(u,Proxy.NO_PROXY));
     }
     static JSONArray discover(Context context)throws Exception{
         wifiNetwork=wifi(context);
-        if(wifiNetwork==null)throw new IOException("Connect your phone to Wi-Fi first.");
         WifiManager wifi=(WifiManager)context.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
         WifiManager.MulticastLock lock=wifi==null?null:wifi.createMulticastLock("casty");
         if(lock!=null)lock.acquire();
         Set<String> locations=new LinkedHashSet<>();
         try(DatagramSocket sock=new DatagramSocket(null)){
-            wifiNetwork.bindSocket(sock);
             sock.bind(new InetSocketAddress(0));
             String[] targets={"ssdp:all","upnp:rootdevice","urn:schemas-upnp-org:device:MediaRenderer:1","urn:schemas-upnp-org:service:AVTransport:1"};
             for(String target:targets){
@@ -62,7 +87,6 @@ final class Dlna {
     }
     static JSONArray manual(Context context,String input)throws Exception{
         wifiNetwork=wifi(context);
-        if(wifiNetwork==null)throw new IOException("Connect to Wi-Fi first.");
         String[] parts=input.trim().split(":",-1);
         if(parts.length>2||!parts[0].matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}"))throw new IOException("Enter a local IPv4 address, optionally :port.");
         for(String octet:parts[0].split("\\."))if(Integer.parseInt(octet)>255)throw new IOException("Invalid IP address.");
@@ -128,9 +152,9 @@ final class Dlna {
     private static byte[] request(URL url,String action,byte[] payload,int timeout)throws Exception{
         if(!"http".equals(url.getProtocol()))throw new IOException("Expected HTTP receiver");
         int port=url.getPort()==-1?80:url.getPort();
-        try(Socket s=new Socket()){
-            android.net.Network network=wifiNetwork;if(network!=null)network.bindSocket(s);
-            s.connect(new InetSocketAddress(url.getHost(),port),timeout);s.setSoTimeout(timeout);
+        try(Socket s=openSocket(url.getHost(),port,timeout)){
+            s.setSoTimeout(timeout);
+            localRoutes.put(s.getInetAddress().getHostAddress(),s.getLocalAddress());
             String path=url.getFile().isEmpty()?"/":url.getFile();
             String header=(action==null?"GET":"POST")+" "+path+" HTTP/1.1\r\nHost: "+url.getHost()+":"+port+"\r\nUser-Agent: curl/8.22.0\r\nAccept: */*\r\n";
             if(action!=null)header+="Content-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \""+AV+"#"+action+"\"\r\nContent-Length: "+payload.length+"\r\nConnection: close\r\n";

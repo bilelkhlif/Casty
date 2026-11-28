@@ -18,7 +18,7 @@ final class HlsServer implements AutoCloseable {
     private long next;
     HlsServer(String control)throws Exception{
         URL url=new URL(control);receiver=InetAddress.getByName(url.getHost());
-        try(DatagramSocket route=new DatagramSocket()){Dlna.bindWifi(route);route.connect(receiver,url.getPort()==-1?80:url.getPort());local=route.getLocalAddress();}
+        local=Dlna.localAddress(receiver,url.getPort()==-1?80:url.getPort());
         if(local.isAnyLocalAddress()||local.isLoopbackAddress())throw new IOException("No local route to receiver");
         server=new ServerSocket();server.bind(new InetSocketAddress(local,0));
         new Thread(()->{while(!server.isClosed()){try{Socket s=server.accept();clients.submit(()->serve(s));}catch(Exception e){if(!server.isClosed())android.util.Log.w("Casty","HTTP accept",e);}}},"lightcast-http").start();
