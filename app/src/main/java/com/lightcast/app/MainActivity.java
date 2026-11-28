@@ -18,7 +18,7 @@ public class MainActivity extends Activity {
     private volatile JSONArray devices=new JSONArray();
     private volatile boolean scanning;
     private String pendingControl;
-    private int pendingQuality,pendingFps,pendingMbps,pendingLead,pendingHeadroom;
+    private int pendingQuality,pendingFps,pendingMbps,pendingLead;
     private boolean pendingAdaptive;
     private boolean pendingAudio,pendingFill;
     private String pendingMode;
@@ -48,7 +48,7 @@ public class MainActivity extends Activity {
         if(req!=CAPTURE)return;
         if(result!=RESULT_OK||data==null){CastService.status="Screen capture cancelled.";return;}
         Intent i=new Intent(this,CastService.class);
-        i.putExtra("result",result).putExtra("data",data).putExtra("control",pendingControl).putExtra("quality",pendingQuality).putExtra("audio",pendingAudio).putExtra("mode",pendingMode).putExtra("fill",pendingFill).putExtra("fps",pendingFps).putExtra("mbps",pendingMbps).putExtra("adaptive",pendingAdaptive).putExtra("receiverLead",pendingLead).putExtra("turboHeadroom",pendingHeadroom);
+        i.putExtra("result",result).putExtra("data",data).putExtra("control",pendingControl).putExtra("quality",pendingQuality).putExtra("audio",pendingAudio).putExtra("mode",pendingMode).putExtra("fill",pendingFill).putExtra("fps",pendingFps).putExtra("mbps",pendingMbps).putExtra("adaptive",pendingAdaptive).putExtra("receiverLead",pendingLead);
         try{startForegroundService(i);}catch(Exception e){CastService.status="Cannot start capture: "+e.getMessage();}
     }
     final class Bridge {
@@ -68,11 +68,11 @@ public class MainActivity extends Activity {
             new Thread(()->{try{devices=Dlna.manual(MainActivity.this,address);CastService.status=devices.length()==0?"No renderer at this address. Check IP and DLNA DMR mode; try IP:port.":"Receiver connected. Tap Start screen mirroring.";}
             catch(Exception e){CastService.status="Manual discovery failed: "+e.getMessage();}finally{scanning=false;}},"manual-discovery").start();
         }
-        @JavascriptInterface public void start(String control,int quality,boolean audio,String mode,boolean fill,int fps,int mbps,boolean adaptive,int receiverLead,int turboHeadroom){
+        @JavascriptInterface public void start(String control,int quality,boolean audio,String mode,boolean fill,int fps,int mbps,boolean adaptive,int receiverLead){
             boolean found=false;JSONArray snapshot=devices;
             for(int n=0;n<snapshot.length();n++){JSONObject d=snapshot.optJSONObject(n);if(d!=null&&control.equals(d.optString("control")))found=true;}
             if(!found||CastService.running)return;
-            runOnUiThread(()->{pendingControl=control;pendingQuality=quality==480||quality==720?quality:1080;pendingFps=(fps==20||fps==25||fps==30||fps==50||fps==60)?fps:25;pendingMbps=Math.max(0,Math.min(8,mbps));pendingAdaptive=adaptive;pendingLead=0;pendingHeadroom=Math.max(3,Math.min(48,turboHeadroom));pendingAudio=audio&&android.os.Build.VERSION.SDK_INT>=29;pendingMode=mode;pendingFill=fill;
+            runOnUiThread(()->{pendingControl=control;pendingQuality=quality==480||quality==720?quality:1080;pendingFps=(fps==20||fps==25||fps==30||fps==50||fps==60)?fps:25;pendingMbps=Math.max(0,Math.min(8,mbps));pendingAdaptive=adaptive;pendingLead=0;pendingAudio=audio&&android.os.Build.VERSION.SDK_INT>=29;pendingMode=mode;pendingFill=fill;
                 if(pendingAudio&&checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},AUDIO);else askCapture();});
         }
         @JavascriptInterface public void syncPlayer(){runOnUiThread(()->{if(CastService.running)startActivity(new Intent(MainActivity.this,SyncPlayerActivity.class));else CastService.status="Start mirroring before opening the sync player.";});}
