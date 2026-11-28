@@ -9,7 +9,8 @@ final class TsMuxer {
     private final int[] cc;
     private final ByteArrayOutputStream out=new ByteArrayOutputStream();
     private final boolean audio;
-    TsMuxer(boolean audio,int[] continuity){this.audio=audio;this.cc=continuity;tables();}
+    private final long pcrLead;
+    TsMuxer(boolean audio,int[] continuity,int leadMs){this.audio=audio;this.cc=continuity;this.pcrLead=leadMs*90L;tables();}
     byte[] takeBytes(){byte[] b=out.toByteArray();out.reset();return b;}
     private static void append(ByteArrayOutputStream out,byte[] data){out.write(data,0,data.length);}
     byte[] bytes(){return out.toByteArray();}
@@ -43,7 +44,7 @@ final class TsMuxer {
         append(pes,new byte[]{0,0,1,(byte)stream,(byte)(n>>8),(byte)n,(byte)0x80,(byte)0x80,5,
             (byte)(0x21|((pts>>29)&0x0e)),(byte)(pts>>22),(byte)(1|((pts>>14)&0xfe)),(byte)(pts>>7),(byte)(1|((pts<<1)&0xfe))});
         append(pes,data);
-        packetize(pid,pes.toByteArray(),pid==VIDEO?pts:-1,key);
+        packetize(pid,pes.toByteArray(),pid==VIDEO?Math.max(0,pts-pcrLead):-1,key);
     }
     private void packetize(int pid,byte[] data,long pcr,boolean random){
         int pos=0;

@@ -22,7 +22,11 @@ public final class CastService extends Service {
     private MediaCodec video,audio;
     private Surface surface;
     private ScreenCanvas canvas;
-    private boolean direct,fast,fill;
+    private boolean direct,fast,fill,smooth;
+    private long lastTablesUs=-1,lastDiagnosticNs;
+    private int framesSinceReport;
+    private long lastFrameNs,maxGapMs;
+    private TsRate rate;
     private long segmentUs;
     private final int[] continuity=new int[8192];
     private AudioRecord record;
@@ -36,7 +40,7 @@ public final class CastService extends Service {
     @Override public int onStartCommand(Intent i,int flags,int startId){
         if(i!=null&&"stop".equals(i.getAction())){stopSelf();return START_NOT_STICKY;}
         if(i==null||active)return START_NOT_STICKY;
-        control=i.getStringExtra("control");withAudio=Build.VERSION.SDK_INT>=29&&i.getBooleanExtra("audio",false);int quality=i.getIntExtra("quality",1080);String mode=i.getStringExtra("mode");direct="direct".equals(mode);fast=!"stable".equals(mode);fill=i.getBooleanExtra("fill",false);segmentUs=fast?250000:750000;
+        control=i.getStringExtra("control");withAudio=Build.VERSION.SDK_INT>=29&&i.getBooleanExtra("audio",false);int quality=i.getIntExtra("quality",1080);String mode=i.getStringExtra("mode");smooth="smooth".equals(mode);direct=smooth||"direct".equals(mode);fast=!"stable".equals(mode);fill=i.getBooleanExtra("fill",false);segmentUs=smooth?1000000:fast?250000:750000;
         Intent data=i.getParcelableExtra("data");int result=i.getIntExtra("result",Activity.RESULT_CANCELED);
         NotificationManager nm=getSystemService(NotificationManager.class);nm.createNotificationChannel(new NotificationChannel("cast","Screen casting",NotificationManager.IMPORTANCE_LOW));
         PendingIntent stop=PendingIntent.getService(this,1,new Intent(this,CastService.class).setAction("stop"),PendingIntent.FLAG_IMMUTABLE);
@@ -60,12 +64,19 @@ public final class CastService extends Service {
             final int w=quality==1080?1920:1280,h=quality==1080?1080:720;
             MediaFormat fmt=MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC,w,h);
             fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            fmt.setInteger(MediaFormat.KEY_BIT_RATE,quality==1080?6000000:3500000);fmt.setInteger(MediaFormat.KEY_FRAME_RATE,20);
+            int bitrate=smooth?(quality==1080?4000000:2000000):(quality==1080?6000000:3500000);
+            fmt.setInteger(MediaFormat.KEY_BIT_RATE,bitrate);fmt.setInteger(MediaFormat.KEY_FRAME_RATE,smooth?25:20);
+            video=MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+            if(smooth){
+                MediaCodecInfo.EncoderCapabilities ec=video.getCodecInfo().getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).getEncoderCapabilities();
+                if(ec.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR))fmt.setInteger(MediaFormat.KEY_BITRATE_MODE,MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
+                rate=new TsRate(quality==1080?5500000:3000000,25);
+            }
             fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1);fmt.setInteger(MediaFormat.KEY_PROFILE,MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
             if(Build.VERSION.SDK_INT>=29)fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES,0);
-            video=MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);video.configure(fmt,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);
+            video.configure(fmt,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);
             surface=video.createInputSurface();video.start();
-            canvas=new ScreenCanvas(surface,w,h,sourceW,sourceH,fill);
+            canvas=new ScreenCanvas(surface,w,h,sourceW,sourceH,fill,smooth?25:20);
             if(withAudio)setupAudio();
             startNs=System.nanoTime();
             display=projection.createVirtualDisplay("Casty",sourceW,sourceH,dm.densityDpi,DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,canvas.input(),null,null);
@@ -90,6 +101,10 @@ public final class CastService extends Service {
                 if(!playIssued&&(direct?server.liveReady():server.count()>=3)){
                     playIssued=true;String url=server.url();
                     new Thread(()->{try{if(active){Dlna.play(control,url,direct);if(active)status="Playback requested · "+w+" × "+h+(withAudio?" · AAC audio":" · video only");}}catch(Exception e){if(active){status="Receiver control failed: "+e.getMessage();active=false;stopSelf();}}},"lightcast-play").start();
+                }
+                if(smooth&&playIssued&&now-lastDiagnosticNs>=2_000_000_000L){
+                    if(lastDiagnosticNs>0&&active)status="Direct smooth · "+w+" × "+h+" · "+String.format(java.util.Locale.US,"%.1f fps",framesSinceReport*1e9/(now-lastDiagnosticNs))+" · max frame gap "+maxGapMs+" ms · "+server.diagnostics();
+                    lastDiagnosticNs=now;framesSinceReport=0;maxGapMs=0;
                 }
                 Thread.sleep(4);
             }
@@ -152,13 +167,16 @@ public final class CastService extends Service {
                 if(firstVideoPts==Long.MIN_VALUE){firstVideoPts=info.presentationTimeUs;videoOffset=Math.max(0,nowUs()-50000);}
                 long us=Math.max(lastVideoUs,info.presentationTimeUs-firstVideoPts+videoOffset);lastVideoUs=us;
                 boolean key=(info.flags&MediaCodec.BUFFER_FLAG_KEY_FRAME)!=0;
-                if(key&&(mux==null||us-segmentStart>=segmentUs)){
+                long frameNs=System.nanoTime();if(lastFrameNs!=0)maxGapMs=Math.max(maxGapMs,(frameNs-lastFrameNs)/1000000);lastFrameNs=frameNs;framesSinceReport++;
+                if(key&&(mux==null||(!smooth&&us-segmentStart>=segmentUs))){
                     if(mux!=null&&!direct)server.add((us-segmentStart)/1000000.0,mux.bytes());
-                    mux=new TsMuxer(withAudio,continuity);segmentStart=us;syncRequested=false;
+                    mux=new TsMuxer(withAudio,continuity,smooth?100:0);segmentStart=us;syncRequested=false;
                 }
-                if(mux!=null){mux.video(key?concat(config,data):data,us,key);
-                    if(direct)server.publish(mux.takeBytes(),key&&us==segmentStart);
-                    if(!syncRequested&&us-segmentStart>=segmentUs){Bundle p=new Bundle();p.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);video.setParameters(p);syncRequested=true;}
+                if(mux!=null){
+                    if(smooth&&(key||us-lastTablesUs>=100000)){mux.tables();lastTablesUs=us;}
+                    mux.video(key?concat(config,data):data,us,key);
+                    if(direct){byte[] payload=mux.takeBytes();server.publish(smooth?rate.pad(payload):payload,smooth?key:key&&us==segmentStart);}
+                    if(!smooth&&!syncRequested&&us-segmentStart>=segmentUs){Bundle p=new Bundle();p.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME,0);video.setParameters(p);syncRequested=true;}
                 }
             }finally{video.releaseOutputBuffer(idx,false);}
         }

@@ -27,6 +27,11 @@ jobs:
           test -x "$SDKMANAGER"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" 'platforms;android-35' 'build-tools;35.0.0'
+      - name: MPEG-TS transport smoke test
+        run: |
+          mkdir -p /tmp/casty-ts
+          javac -d /tmp/casty-ts app/src/main/java/com/lightcast/app/TsMuxer.java app/src/main/java/com/lightcast/app/TsRate.java tests/TsSmoke.java
+          java -cp /tmp/casty-ts com.lightcast.app.TsSmoke
       - name: Build and run unit tests
         run: gradle --no-daemon :app:assembleDebug :app:testDebugUnitTest
       - uses: actions/upload-artifact@v4

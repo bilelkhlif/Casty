@@ -20,15 +20,17 @@ final class HlsServer implements AutoCloseable {
     private final ArrayList<LiveClient> liveClients=new ArrayList<>();
     private final ByteArrayOutputStream bootstrap=new ByteArrayOutputStream();
     private boolean ready,closed;
+    private int connections,overflows,maxQueue;
+    synchronized String diagnostics(){return "GETs "+connections+" · queue "+maxQueue+"/64 · drops "+overflows;}
     private static final class LiveClient { final Socket socket; final ArrayBlockingQueue<byte[]> queue=new ArrayBlockingQueue<>(64); LiveClient(Socket s){socket=s;} }
     synchronized boolean liveReady(){return ready;}
     synchronized void publish(byte[] data,boolean key){
         if(data.length==0||closed)return;
         if(key){bootstrap.reset();ready=true;}
         if(ready){if(bootstrap.size()+data.length<=4*1024*1024)bootstrap.write(data,0,data.length);else{bootstrap.reset();ready=false;}}
-        Iterator<LiveClient> it=liveClients.iterator();while(it.hasNext()){LiveClient client=it.next();if(!client.queue.offer(data)){it.remove();try{client.socket.close();}catch(IOException ignored){}}}
+        Iterator<LiveClient> it=liveClients.iterator();while(it.hasNext()){LiveClient client=it.next();if(!client.queue.offer(data)){overflows++;it.remove();try{client.socket.close();}catch(IOException ignored){}}else maxQueue=Math.max(maxQueue,client.queue.size());}
     }
-    private synchronized boolean register(LiveClient client){if(closed||liveClients.size()>=2)return false;if(ready&&bootstrap.size()>0)client.queue.offer(bootstrap.toByteArray());liveClients.add(client);return true;}
+    private synchronized boolean register(LiveClient client){if(closed||liveClients.size()>=2)return false;if(ready&&bootstrap.size()>0)client.queue.offer(bootstrap.toByteArray());liveClients.add(client);connections++;return true;}
     private synchronized void unregister(LiveClient client){liveClients.remove(client);}
     HlsServer(String control,boolean fast,boolean direct)throws Exception{
         this.fast=fast;this.direct=direct;

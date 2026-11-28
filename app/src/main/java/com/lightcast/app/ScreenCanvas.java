@@ -22,10 +22,11 @@ final class ScreenCanvas implements AutoCloseable {
     private final AtomicBoolean available=new AtomicBoolean();
     private boolean hasFrame;
     private long nextNs;
+    private final long periodNs;
     private final float[] transform=new float[16];
     private final FloatBuffer vertices=ByteBuffer.allocateDirect(16*4).order(ByteOrder.nativeOrder()).asFloatBuffer();
-    ScreenCanvas(Surface target,int outW,int outH,int sourceW,int sourceH,boolean fill)throws Exception{
-        this.outW=outW;this.outH=outH;this.fill=fill;
+    ScreenCanvas(Surface target,int outW,int outH,int sourceW,int sourceH,boolean fill,int fps)throws Exception{
+        this.outW=outW;this.outH=outH;this.fill=fill;this.periodNs=1_000_000_000L/fps;
         try{
             egl=EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);int[] versions=new int[2];
             check(EGL14.eglInitialize(egl,versions,0,versions,1),"EGL initialize");
@@ -60,7 +61,7 @@ final class ScreenCanvas implements AutoCloseable {
         long now=System.nanoTime();if(now<nextNs)return;
         if(available.getAndSet(false)){texture.updateTexImage();texture.getTransformMatrix(transform);hasFrame=true;}
         if(!hasFrame)return;
-        nextNs=now+50_000_000L;
+        nextNs=nextNs==0||now-nextNs>periodNs?now+periodNs:nextNs+periodNs;
         GLES20.glViewport(0,0,outW,outH);GLES20.glClearColor(0,0,0,1);GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
         double sx=(double)outW/sourceW,sy=(double)outH/sourceH,k=fill?Math.max(sx,sy):Math.min(sx,sy);
         int w=Math.max(1,(int)Math.round(sourceW*k)),h=Math.max(1,(int)Math.round(sourceH*k));
