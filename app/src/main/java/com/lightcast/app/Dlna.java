@@ -77,6 +77,10 @@ final class Dlna {
             for(int p:new int[]{49160,49153,49152,80,8080,1900})ports.add(p);
             for(int p=49152;p<=49231;p++)if(!ports.contains(p))ports.add(p);
         }
+        if(parts.length==2){
+            JSONObject result=probeDetailed(host,ports.get(0),5000);
+            return new JSONArray().put(result);
+        }
         java.util.concurrent.ExecutorService pool=java.util.concurrent.Executors.newFixedThreadPool(12);
         java.util.concurrent.CompletionService<JSONObject> jobs=new java.util.concurrent.ExecutorCompletionService<>(pool);
         try{
@@ -90,34 +94,76 @@ final class Dlna {
         }finally{pool.shutdownNow();}
     }
     private static JSONObject probeReceiver(String host,int port,int timeout){
+        try{return probeDetailed(host,port,timeout);}catch(Exception e){return null;}
+    }
+    private static JSONObject probeDetailed(String host,int port,int timeout)throws Exception{
         String base="http://"+host+":"+port;
-        try{JSONObject item=describe(base+"/description.xml",timeout);if(item!=null)return item;}catch(Exception ignored){}
+        String diagnostic;
+        try{
+            JSONObject item=describe(base+"/description.xml",timeout);
+            if(item!=null)return item;
+            diagnostic="description has no AVTransport service";
+        }catch(Exception e){diagnostic="GET "+e.getClass().getSimpleName()+": "+e.getMessage();}
         String control=base+"/_urn:schemas-upnp-org:service:AVTransport_control";
         try{
             String response=soapResponse(control,"GetTransportInfo","<InstanceID>0</InstanceID>",timeout);
-            if(!response.contains("GetTransportInfoResponse"))return null;
+            if(!response.contains("GetTransportInfoResponse"))throw new IOException("Unexpected SOAP response");
             return new JSONObject().put("name","AlphaSAT / GX Renderer").put("host",host).put("control",control);
-        }catch(Exception e){android.util.Log.d("Casty","Direct control probe failed at "+host+":"+port,e);return null;}
+        }catch(Exception e){throw new IOException(diagnostic+"; SOAP "+e.getClass().getSimpleName()+": "+e.getMessage());}
+    }
+    private static String readLine(InputStream in)throws IOException{
+        ByteArrayOutputStream b=new ByteArrayOutputStream();
+        for(int i=0;i<8192;i++){
+            int c=in.read();if(c<0)return b.size()==0?null:b.toString("US-ASCII");
+            if(c==10)return b.toString("US-ASCII").replace("\r","");
+            b.write(c);
+        }
+        throw new IOException("HTTP line too long");
+    }
+    private static void readBytes(InputStream in,ByteArrayOutputStream out,int count)throws IOException{
+        if(count<0||count>131072-out.size())throw new IOException("Response too large");
+        byte[] buf=new byte[4096];
+        while(count>0){int n=in.read(buf,0,Math.min(count,buf.length));if(n<0)throw new EOFException("Truncated HTTP response");out.write(buf,0,n);count-=n;}
+    }
+    private static byte[] request(URL url,String action,byte[] payload,int timeout)throws Exception{
+        if(!"http".equals(url.getProtocol()))throw new IOException("Expected HTTP receiver");
+        int port=url.getPort()==-1?80:url.getPort();
+        try(Socket s=new Socket()){
+            android.net.Network network=wifiNetwork;if(network!=null)network.bindSocket(s);
+            s.connect(new InetSocketAddress(url.getHost(),port),timeout);s.setSoTimeout(timeout);
+            String path=url.getFile().isEmpty()?"/":url.getFile();
+            String header=(action==null?"GET":"POST")+" "+path+" HTTP/1.1\r\nHost: "+url.getHost()+":"+port+"\r\nUser-Agent: curl/8.22.0\r\nAccept: */*\r\n";
+            if(action!=null)header+="Content-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \""+AV+"#"+action+"\"\r\nContent-Length: "+payload.length+"\r\nConnection: close\r\n";
+            OutputStream out=s.getOutputStream();out.write((header+"\r\n").getBytes(StandardCharsets.US_ASCII));if(payload!=null)out.write(payload);out.flush();
+            InputStream in=new BufferedInputStream(s.getInputStream());
+            String status=readLine(in);if(status==null)throw new IOException("No HTTP response");
+            String[] tokens=status.split(" ",3);if(tokens.length<2||!tokens[1].equals("200"))throw new IOException(status);
+            int length=-1;boolean chunked=false;boolean ended=false;
+            for(int i=0;i<100;i++){
+                String line=readLine(in);if(line==null)throw new EOFException("Incomplete headers");
+                if(line.isEmpty()){ended=true;break;}
+                int colon=line.indexOf(':');if(colon<0)continue;
+                String key=line.substring(0,colon).trim(),val=line.substring(colon+1).trim();
+                if(key.equalsIgnoreCase("Content-Length"))length=Integer.parseInt(val);
+                if(key.equalsIgnoreCase("Transfer-Encoding"))chunked=val.toLowerCase(Locale.ROOT).contains("chunked");
+            }
+            if(!ended)throw new IOException("Too many HTTP headers");
+            ByteArrayOutputStream body=new ByteArrayOutputStream();
+            if(chunked){while(true){String line=readLine(in);if(line==null)throw new EOFException("Missing chunk");int count=Integer.parseInt(line.split(";",2)[0].trim(),16);if(count==0)break;readBytes(in,body,count);if(!"".equals(readLine(in)))throw new IOException("Invalid chunk delimiter");}}
+            else if(length>=0)readBytes(in,body,length);
+            else {byte[] buf=new byte[4096];int n;while((n=in.read(buf))!=-1){if(body.size()+n>131072)throw new IOException("Response too large");body.write(buf,0,n);}}
+            return body.toByteArray();
+        }
     }
     private static JSONObject describe(String loc,int timeout)throws Exception{
-        URL url=new URL(loc);HttpURLConnection c=connection(url);
-        c.setConnectTimeout(timeout);c.setReadTimeout(timeout);c.setInstanceFollowRedirects(false);
-        Document doc;
-        try{
-            if(c.getResponseCode()!=200)return null;
-            ByteArrayOutputStream data=new ByteArrayOutputStream();
-            try(InputStream in=c.getInputStream()){
-                byte[] buf=new byte[4096];int n;while((n=in.read(buf))!=-1){if(data.size()+n>131072)throw new IOException("Description too large");data.write(buf,0,n);}
-            }
-            byte[] raw=data.toByteArray();
-            String xml=new String(raw,StandardCharsets.UTF_8).replace("\\u0000","");
-            if(xml.toUpperCase(Locale.ROOT).contains("<!DOCTYPE"))throw new IOException("Unexpected XML declaration");
-            DocumentBuilderFactory f=DocumentBuilderFactory.newInstance();f.setNamespaceAware(true);f.setExpandEntityReferences(false);
-            try{f.setFeature("http://apache.org/xml/features/disallow-doctype-decl",true);}catch(javax.xml.parsers.ParserConfigurationException ignored){}
-            javax.xml.parsers.DocumentBuilder builder=f.newDocumentBuilder();
-            builder.setEntityResolver((publicId,systemId)->{throw new org.xml.sax.SAXException("External XML entities are disabled");});
-            doc=builder.parse(new ByteArrayInputStream(raw));
-        }finally{c.disconnect();}
+        URL url=new URL(loc);byte[] raw=request(url,null,null,timeout);
+        String xml=new String(raw,StandardCharsets.UTF_8).replace(String.valueOf((char)0),"");
+        if(xml.toUpperCase(Locale.ROOT).contains("<!DOCTYPE"))throw new IOException("Unexpected XML declaration");
+        DocumentBuilderFactory f=DocumentBuilderFactory.newInstance();f.setNamespaceAware(true);f.setExpandEntityReferences(false);
+        try{f.setFeature("http://apache.org/xml/features/disallow-doctype-decl",true);}catch(javax.xml.parsers.ParserConfigurationException ignored){}
+        javax.xml.parsers.DocumentBuilder builder=f.newDocumentBuilder();
+        builder.setEntityResolver((publicId,systemId)->{throw new org.xml.sax.SAXException("External XML entities are disabled");});
+        Document doc=builder.parse(new ByteArrayInputStream(raw));
         NodeList list=doc.getElementsByTagNameNS("*","service");
         for(int n=0;n<list.getLength();n++){
             Element e=(Element)list.item(n);if(!AV.equals(value(e,"serviceType").trim()))continue;
@@ -140,21 +186,7 @@ final class Dlna {
     static void stop(String control)throws Exception{soap(control,"Stop","<InstanceID>0</InstanceID>");}
     static void soap(String control,String action,String args)throws Exception{soapResponse(control,action,args,5000);}
     private static String soapResponse(String control,String action,String args,int timeout)throws Exception{
-        HttpURLConnection c=connection(new URL(control));c.setConnectTimeout(timeout);c.setReadTimeout(timeout);c.setInstanceFollowRedirects(false);
-        c.setRequestMethod("POST");c.setDoOutput(true);c.setRequestProperty("Content-Type","text/xml; charset=utf-8");c.setRequestProperty("SOAPAction","\""+AV+"#"+action+"\"");
         byte[] payload=("<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:"+action+" xmlns:u=\""+AV+"\">"+args+"</u:"+action+"></s:Body></s:Envelope>").getBytes(StandardCharsets.UTF_8);
-        c.setRequestProperty("Connection","close");
-        c.setRequestProperty("User-Agent","Casty UPnP/1.0");
-        c.setFixedLengthStreamingMode(payload.length);
-        try{
-            try(OutputStream out=c.getOutputStream()){out.write(payload);}
-            int code=c.getResponseCode();
-            if(code!=200)throw new IOException(action+" HTTP "+code);
-            try(InputStream in=c.getInputStream()){
-                ByteArrayOutputStream data=new ByteArrayOutputStream();byte[] buf=new byte[2048];int n;
-                while((n=in.read(buf))!=-1){if(data.size()+n>65536)throw new IOException("SOAP response too large");data.write(buf,0,n);}
-                return new String(data.toByteArray(),StandardCharsets.UTF_8);
-            }
-        }finally{c.disconnect();}
+        return new String(request(new URL(control),action,payload,timeout),StandardCharsets.UTF_8);
     }
 }
