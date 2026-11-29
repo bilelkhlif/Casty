@@ -8,6 +8,7 @@ final class TsPacer {
     private byte[] reusable=new byte[0];
     TsPacer(){this(TICK_NS);}
     TsPacer(long tickNs){if(tickNs<=0||tickNs>20_000_000L)throw new IllegalArgumentException("tick");this.tickNs=tickNs;}
+    static int startupRate(int normalRate){return Math.max(normalRate,12000000);}
     static int boundedTicks(long due){return (int)Math.max(1,Math.min(4,due));}
     int packets(int bitsPerSecond){return packets(bitsPerSecond,1);}
     int packets(int bitsPerSecond,int ticks){

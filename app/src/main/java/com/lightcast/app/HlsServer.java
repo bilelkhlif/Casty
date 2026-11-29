@@ -18,7 +18,7 @@ final class HlsServer implements AutoCloseable {
     private final InetAddress receiver;
     private final InetAddress local;
     private long next;
-    private final boolean fast,direct,paced,ultra,liveHint,turbo,liveRecovery;
+    private final boolean fast,direct,paced,ultra,liveHint,turbo,liveRecovery,fastStart;
     private static final long RECOVERY_AGE_NS=450_000_000L, RECOVERY_COOLDOWN_NS=1_000_000_000L;
     private volatile long lastSenderMs=-1,lastSenderNs;
     long senderMs(){return System.nanoTime()-lastSenderNs>3000000000L?-1:lastSenderMs;}
@@ -29,9 +29,11 @@ final class HlsServer implements AutoCloseable {
     private long maxWriteMs,maxPacingLateNs,catchupTicks,discardedTicks,slowWrites,blockedWriteNs,maxQueueAgeMs,totalBytes,firstWriteNs,lastWriteNs;
     private int sendBufferBytes;
     private long skippedPaddingBytes,writeWaits,liveResyncs,staleChunks;
+    private long startupWaitMs=-1,startupIdrMs=-1;
     void setTransportRate(int rate){transportRate=rate;}
     synchronized boolean consumeKeyframeRequest(){boolean result=requestKeyframe;requestKeyframe=false;return result;}
     private synchronized void recordWrite(long nanos,int bytes,long now){maxWriteMs=Math.max(maxWriteMs,nanos/1000000);if(nanos>=20_000_000L){slowWrites++;blockedWriteNs+=nanos;}if(firstWriteNs==0)firstWriteNs=now-nanos;lastWriteNs=now;totalBytes+=bytes;}
+    private synchronized void recordStartup(long wait,long idr){startupWaitMs=wait/1000000;startupIdrMs=idr/1000000;}
     private synchronized void recordPaddingSkip(int bytes){skippedPaddingBytes+=bytes;}
     private synchronized void recordWait(){writeWaits++;}
     private synchronized void recordSendBuffer(int bytes){sendBufferBytes=bytes;}
@@ -43,7 +45,7 @@ final class HlsServer implements AutoCloseable {
     private int connections,overflows,maxQueue;
     synchronized long[] pressure(){return new long[]{blockedWriteNs,liveResyncs,overflows};}
     synchronized int currentQueue(){int max=0;for(LiveClient client:liveClients)max=Math.max(max,client.queue.size());return max;}
-    synchronized String diagnostics(){return "5 ms pacing · GETs "+connections+" · queue "+maxQueue+"/64 · drops "+overflows+" · max socket write "+maxWriteMs+" ms · max pacing late "+(maxPacingLateNs/1000000)+" ms · recovered ticks "+catchupTicks+" · missed "+discardedTicks+" · TCP buffer "+sendBufferBytes/1024+" KiB · writes ≥20 ms "+slowWrites+" ("+blockedWriteNs/1000000+" ms total) · peak queue age "+maxQueueAgeMs+" ms · writable waits "+writeWaits+" · live resyncs "+liveResyncs+" · stale chunks skipped "+staleChunks+" · skipped padding "+skippedPaddingBytes/1024+" KiB · actual TS "+String.format(Locale.US,"%.2f Mbps",lastWriteNs>firstWriteNs?totalBytes*8000.0/(lastWriteNs-firstWriteNs):0.0);}
+    synchronized String diagnostics(){return "5 ms pacing · "+(fastStart?"Fast start":"Standard start")+" · first IDR wait/send "+startupWaitMs+"/"+startupIdrMs+" ms · GETs "+connections+" · queue "+maxQueue+"/64 · drops "+overflows+" · max socket write "+maxWriteMs+" ms · max pacing late "+(maxPacingLateNs/1000000)+" ms · recovered ticks "+catchupTicks+" · missed "+discardedTicks+" · TCP buffer "+sendBufferBytes/1024+" KiB · writes ≥20 ms "+slowWrites+" ("+blockedWriteNs/1000000+" ms total) · peak queue age "+maxQueueAgeMs+" ms · writable waits "+writeWaits+" · live resyncs "+liveResyncs+" · stale chunks skipped "+staleChunks+" · skipped padding "+skippedPaddingBytes/1024+" KiB · actual TS "+String.format(Locale.US,"%.2f Mbps",lastWriteNs>firstWriteNs?totalBytes*8000.0/(lastWriteNs-firstWriteNs):0.0);}
     private static final class Chunk {final byte[] data;final long captureUs,enqueuedNs;Chunk(byte[] d,long c){data=d;captureUs=c;enqueuedNs=System.nanoTime();}}
     private static final class LiveClient { final Socket socket; boolean waiting,recovering; long lastRecoveryNs; volatile Chunk inFlight; final ArrayBlockingQueue<Chunk> queue=new ArrayBlockingQueue<>(64); LiveClient(Socket s){socket=s;} }
     synchronized boolean liveReady(){return ready;}
@@ -79,8 +81,8 @@ final class HlsServer implements AutoCloseable {
     }
     private synchronized boolean register(LiveClient client){if(closed||liveClients.size()>=2)return false;if(paced){client.waiting=true;requestKeyframe=true;}else if(ready&&bootstrap.size()>0)client.queue.offer(new Chunk(bootstrap.toByteArray(),-1));liveClients.add(client);connections++;return true;}
     private synchronized void unregister(LiveClient client){liveClients.remove(client);}
-    HlsServer(String control,boolean fast,boolean direct,boolean paced,boolean ultra,boolean liveHint,boolean turbo,boolean liveRecovery)throws Exception{
-        this.fast=fast;this.direct=direct;this.paced=paced;this.ultra=ultra;this.liveHint=liveHint;this.turbo=turbo;this.liveRecovery=liveRecovery;
+    HlsServer(String control,boolean fast,boolean direct,boolean paced,boolean ultra,boolean liveHint,boolean turbo,boolean liveRecovery,boolean fastStart)throws Exception{
+        this.fast=fast;this.direct=direct;this.paced=paced;this.ultra=ultra;this.liveHint=liveHint;this.turbo=turbo;this.liveRecovery=liveRecovery;this.fastStart=fastStart;
         URL url=new URL(control);receiver=InetAddress.getByName(url.getHost());
         local=Dlna.localAddress(receiver,url.getPort()==-1?80:url.getPort());
         if(local.isAnyLocalAddress()||local.isLoopbackAddress())throw new IOException("No local route to receiver");
@@ -133,7 +135,9 @@ final class HlsServer implements AutoCloseable {
     private void servePaced(LiveClient client)throws IOException,InterruptedException{
         try{android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);}catch(Exception ignored){}
         // Start at a freshly requested IDR, not a stale cached GOP.
+        long startupBegin=System.nanoTime();
         Chunk current=client.queue.poll(5,TimeUnit.SECONDS);if(current==null)return;client.inFlight=current;
+        long startupReady=System.nanoTime();boolean firstIdr=true;
         int offset=0;
         long tickNs=TsPacer.TICK_NS;
         TsPacer clock=new TsPacer(tickNs);
@@ -151,7 +155,8 @@ final class HlsServer implements AutoCloseable {
             long due=1+late/tickNs;
             int ticks=TsPacer.boundedTicks(due);
             if(due>1)recordLate(late,ticks-1,due-ticks);
-            int packets=clock.packets(transportRate,ticks);
+            boolean priming=fastStart&&firstIdr;
+            int packets=clock.packets(priming?TsPacer.startupRate(transportRate):transportRate,ticks);
             if(due>ticks)next=now-(ticks-1L)*tickNs;
             int limit=packets*188;
             byte[] batch=clock.buffer(packets);
@@ -161,9 +166,10 @@ final class HlsServer implements AutoCloseable {
                 int count=Math.min(limit-position,current.data.length-offset);
                 System.arraycopy(current.data,offset,batch,position,count);
                 position+=count;offset+=count;
-                if(offset==current.data.length){if(current.captureUs>=0)completed=current;current=null;offset=0;}
+                if(offset==current.data.length){if(current.captureUs>=0)completed=current;current=null;offset=0;if(priming)break;}
             }
-            TsPacer.fillNulls(batch,position,limit);
+            // Accelerate the first complete access unit only; never send a startup flood of null packets.
+            if(priming)limit=position;else TsPacer.fillNulls(batch,position,limit);
             // Only one pending batch. Never enqueue padding behind a blocked TCP socket.
             if(lastBuffer!=batch){lastBuffer=batch;wire=ByteBuffer.wrap(batch);}
             wire.clear();wire.limit(limit);
@@ -181,6 +187,7 @@ final class HlsServer implements AutoCloseable {
                 if(Thread.currentThread().isInterrupted())throw new InterruptedException();
             }
             long after=System.nanoTime();recordWrite(after-before,wire.position(),after);if(completed!=null)recordSent(completed);client.inFlight=current;
+            if(firstIdr&&current==null){recordStartup(startupReady-startupBegin,after-startupReady);firstIdr=false;}
             next+=ticks*tickNs;
         }
         }

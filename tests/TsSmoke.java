@@ -48,6 +48,8 @@ public class TsSmoke {
         require(TsPacer.trimPadding(188*4,188*3,188*8)==188*4);
         require(TsPacer.trimPadding(188*8,188*3,188*8)==188*8);
         System.out.println("Backpressure: retain video and partial TS packets, discard only unsent null tail");
+        require(TsPacer.startupRate(4532000)==12000000);
+        require(TsPacer.startupRate(24032000)==24032000);
         TsPacer reuse=new TsPacer(2_000_000L);
         byte[] scratch=reuse.buffer(10);
         java.util.Arrays.fill(scratch,(byte)0x2a);
@@ -96,6 +98,19 @@ public class TsSmoke {
             }
             require(found);
         }
+        // The alternate video PES keeps all packet bytes except the two length bytes.
+        for(int size:new int[]{32,70000}){
+            byte[] picture=new byte[size];picture[3]=1;picture[4]=0x65;
+            TsMuxer normal=new TsMuxer(false,new int[8192],0,true,false);
+            TsMuxer alternate=new TsMuxer(false,new int[8192],0,true,true);
+            normal.video(picture,100000,true);alternate.video(picture,100000,true);
+            byte[] baseline=normal.takeBytes(),variant=alternate.takeBytes();require(baseline.length==variant.length);
+            int pes=-1;for(int i=0;i<variant.length;i+=188){if((((variant[i+1]&31)<<8)|(variant[i+2]&255))==0x101){pes=i+5+(variant[i+4]&255);break;}}
+            require(pes>=0&&variant[pes+4]==0&&variant[pes+5]==0);
+            for(int i=0;i<variant.length;i++)if(i!=pes+4&&i!=pes+5)require(baseline[i]==variant[i]);
+            if(size==32)require(baseline[pes+5]!=0);
+        }
+        System.out.println("Startup rate and unbounded video PES: preserved TS payload and timing");
         byte[] cfg={0,0,0,1,0x67,66,0x40,31,0,0,1,0x68,12};
         byte[] raw={0,0,1,9,0x30,0,0,0,1,0x67,66,0x40,31,0,0,1,0x68,12,0,0,1,9,0x30,0,0,1,0x65,10,11};
         byte[] expected={0,0,0,1,9,0x30,0,0,0,1,0x67,66,0x40,31,0,0,0,1,0x68,12,0,0,0,1,0x65,10,11};

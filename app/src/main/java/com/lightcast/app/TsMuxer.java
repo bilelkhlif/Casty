@@ -9,10 +9,11 @@ final class TsMuxer {
     private final int[] cc;
     private final ByteArrayOutputStream out=new ByteArrayOutputStream();
     private final byte[] packet=new byte[188];
-    private final boolean audio,accessUnits;
+    private final boolean audio,accessUnits,unboundedVideoPes;
     private final long pcrLead;
     TsMuxer(boolean audio,int[] continuity,int leadMs){this(audio,continuity,leadMs,false);}
-    TsMuxer(boolean audio,int[] continuity,int leadMs,boolean accessUnits){this.audio=audio;this.cc=continuity;this.pcrLead=leadMs*90L;this.accessUnits=accessUnits;tables();}
+    TsMuxer(boolean audio,int[] continuity,int leadMs,boolean accessUnits){this(audio,continuity,leadMs,accessUnits,false);}
+    TsMuxer(boolean audio,int[] continuity,int leadMs,boolean accessUnits,boolean unboundedVideoPes){this.audio=audio;this.cc=continuity;this.pcrLead=leadMs*90L;this.accessUnits=accessUnits;this.unboundedVideoPes=unboundedVideoPes;tables();}
     byte[] takeBytes(){byte[] b=out.toByteArray();out.reset();return b;}
     private static void append(ByteArrayOutputStream out,byte[] data){out.write(data,0,data.length);}
     byte[] bytes(){return out.toByteArray();}
@@ -103,7 +104,7 @@ final class TsMuxer {
     }
     private void pes(int pid,int stream,byte[] data,long us,boolean key){
         long pts=Math.max(0,us)*90/1000+90000;
-        int n=data.length+8;if((pid==VIDEO&&!accessUnits)||n>65535)n=0;
+        int n=data.length+8;if((pid==VIDEO&&(!accessUnits||unboundedVideoPes))||n>65535)n=0;
         ByteArrayOutputStream pes=new ByteArrayOutputStream(data.length+14);
         append(pes,new byte[]{0,0,1,(byte)stream,(byte)(n>>8),(byte)n,(byte)(accessUnits&&pid==VIDEO?0x84:0x80),(byte)0x80,5,
             (byte)(0x21|((pts>>29)&0x0e)),(byte)(pts>>22),(byte)(1|((pts>>14)&0xfe)),(byte)(pts>>7),(byte)(1|((pts<<1)&0xfe))});
