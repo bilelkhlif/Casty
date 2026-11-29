@@ -3,6 +3,8 @@ package com.lightcast.app;
 import java.io.*;
 import java.net.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.ByteBuffer;
+import java.nio.channels.*;
 import java.util.*;
 import java.util.concurrent.*;
 
@@ -25,9 +27,12 @@ final class HlsServer implements AutoCloseable {
     private boolean requestKeyframe;
     private long maxWriteMs,maxPacingLateNs,catchupTicks,discardedTicks,slowWrites,blockedWriteNs,maxQueueAgeMs,totalBytes,firstWriteNs,lastWriteNs;
     private int sendBufferBytes;
+    private long skippedPaddingBytes,writeWaits;
     void setTransportRate(int rate){transportRate=rate;}
     synchronized boolean consumeKeyframeRequest(){boolean result=requestKeyframe;requestKeyframe=false;return result;}
     private synchronized void recordWrite(long nanos,int bytes,long now){maxWriteMs=Math.max(maxWriteMs,nanos/1000000);if(nanos>=20_000_000L){slowWrites++;blockedWriteNs+=nanos;}if(firstWriteNs==0)firstWriteNs=now-nanos;lastWriteNs=now;totalBytes+=bytes;}
+    private synchronized void recordPaddingSkip(int bytes){skippedPaddingBytes+=bytes;}
+    private synchronized void recordWait(){writeWaits++;}
     private synchronized void recordSendBuffer(int bytes){sendBufferBytes=bytes;}
     private synchronized void recordQueueAge(Chunk chunk){maxQueueAgeMs=Math.max(maxQueueAgeMs,(System.nanoTime()-chunk.enqueuedNs)/1000000);}
     private synchronized void recordLate(long nanos,long recovered,long discarded){maxPacingLateNs=Math.max(maxPacingLateNs,nanos);catchupTicks+=recovered;discardedTicks+=discarded;}
@@ -36,7 +41,7 @@ final class HlsServer implements AutoCloseable {
     private boolean ready,closed;
     private int connections,overflows,maxQueue;
     synchronized int currentQueue(){int max=0;for(LiveClient client:liveClients)max=Math.max(max,client.queue.size());return max;}
-    synchronized String diagnostics(){return "GETs "+connections+" · queue "+maxQueue+"/64 · drops "+overflows+" · max socket write "+maxWriteMs+" ms · max pacing late "+(maxPacingLateNs/1000000)+" ms · recovered ticks "+catchupTicks+" · missed "+discardedTicks+" · TCP buffer "+sendBufferBytes/1024+" KiB · writes ≥20 ms "+slowWrites+" ("+blockedWriteNs/1000000+" ms total) · peak queue age "+maxQueueAgeMs+" ms · actual TS "+String.format(Locale.US,"%.2f Mbps",lastWriteNs>firstWriteNs?totalBytes*8000.0/(lastWriteNs-firstWriteNs):0.0);}
+    synchronized String diagnostics(){return "GETs "+connections+" · queue "+maxQueue+"/64 · drops "+overflows+" · max socket write "+maxWriteMs+" ms · max pacing late "+(maxPacingLateNs/1000000)+" ms · recovered ticks "+catchupTicks+" · missed "+discardedTicks+" · TCP buffer "+sendBufferBytes/1024+" KiB · writes ≥20 ms "+slowWrites+" ("+blockedWriteNs/1000000+" ms total) · peak queue age "+maxQueueAgeMs+" ms · writable waits "+writeWaits+" · skipped padding "+skippedPaddingBytes/1024+" KiB · actual TS "+String.format(Locale.US,"%.2f Mbps",lastWriteNs>firstWriteNs?totalBytes*8000.0/(lastWriteNs-firstWriteNs):0.0);}
     private static final class Chunk {final byte[] data;final long captureUs,enqueuedNs;Chunk(byte[] d,long c){data=d;captureUs=c;enqueuedNs=System.nanoTime();}}
     private static final class LiveClient { final Socket socket; boolean waiting; volatile Chunk inFlight; final ArrayBlockingQueue<Chunk> queue=new ArrayBlockingQueue<>(64); LiveClient(Socket s){socket=s;} }
     synchronized boolean liveReady(){return ready;}
@@ -56,8 +61,8 @@ final class HlsServer implements AutoCloseable {
         URL url=new URL(control);receiver=InetAddress.getByName(url.getHost());
         local=Dlna.localAddress(receiver,url.getPort()==-1?80:url.getPort());
         if(local.isAnyLocalAddress()||local.isLoopbackAddress())throw new IOException("No local route to receiver");
-        server=new ServerSocket();server.bind(new InetSocketAddress(local,0));
-        new Thread(()->{while(!server.isClosed()){try{Socket s=server.accept();clients.submit(()->serve(s));}catch(Exception e){if(!server.isClosed())android.util.Log.w("Casty","HTTP accept",e);}}},"lightcast-http").start();
+        server=ServerSocketChannel.open().socket();server.bind(new InetSocketAddress(local,0));
+        new Thread(()->{while(!server.isClosed()){try{Socket s=server.getChannel().accept().socket();clients.submit(()->serve(s));}catch(Exception e){if(!server.isClosed())android.util.Log.w("Casty","HTTP accept",e);}}},"lightcast-http").start();
     }
     String url(){return "http://"+local.getHostAddress()+":"+server.getLocalPort()+prefix+(direct?"live.ts":"live.m3u8");}
     synchronized void add(double duration,byte[] bytes){segments.addLast(new Segment(next++,duration,bytes));while(segments.size()>24)segments.removeFirst();}
@@ -98,11 +103,11 @@ final class HlsServer implements AutoCloseable {
         if(liveHint)headers+="transferMode.dlna.org: Streaming\r\ncontentFeatures.dlna.org: "+Dlna.LIVE_FEATURES+"\r\nAccept-Ranges: none\r\n";
         out.write((headers+"\r\n").getBytes(StandardCharsets.US_ASCII));out.flush();if(head)return;
         LiveClient client=new LiveClient(socket);if(!register(client))return;
-        try{if(paced){servePaced(client,out);return;}while(!socket.isClosed()&&!server.isClosed()){
+        try{if(paced){servePaced(client);return;}while(!socket.isClosed()&&!server.isClosed()){
             Chunk chunk=client.queue.poll(5,TimeUnit.SECONDS);if(chunk==null)break;client.inFlight=chunk;out.write(chunk.data);out.flush();recordSent(chunk);client.inFlight=null;
         }}catch(InterruptedException e){Thread.currentThread().interrupt();}finally{unregister(client);}
     }
-    private void servePaced(LiveClient client,OutputStream out)throws IOException,InterruptedException{
+    private void servePaced(LiveClient client)throws IOException,InterruptedException{
         try{android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);}catch(Exception ignored){}
         // Start at a freshly requested IDR, not a stale cached GOP.
         Chunk current=client.queue.poll(5,TimeUnit.SECONDS);if(current==null)return;client.inFlight=current;
@@ -110,6 +115,11 @@ final class HlsServer implements AutoCloseable {
         long tickNs=turbo?2_000_000L:TsPacer.TICK_NS;
         TsPacer clock=new TsPacer(tickNs);
         long next=System.nanoTime();
+        SocketChannel channel=client.socket.getChannel();
+        channel.configureBlocking(false);
+        byte[] lastBuffer=null;ByteBuffer wire=null;
+        try(Selector selector=Selector.open()){
+        channel.register(selector,SelectionKey.OP_WRITE);
         while(!client.socket.isClosed()&&!server.isClosed()){
             long wait=next-System.nanoTime();if(wait>0)TimeUnit.NANOSECONDS.sleep(wait);
             long now=System.nanoTime();
@@ -131,8 +141,25 @@ final class HlsServer implements AutoCloseable {
                 if(offset==current.data.length){if(current.captureUs>=0)completed=current;current=null;offset=0;}
             }
             TsPacer.fillNulls(batch,position,limit);
-            long before=System.nanoTime();out.write(batch,0,limit);out.flush();long after=System.nanoTime();recordWrite(after-before,limit,after);if(completed!=null)recordSent(completed);client.inFlight=current;
+            // Only one pending batch. Never enqueue padding behind a blocked TCP socket.
+            if(lastBuffer!=batch){lastBuffer=batch;wire=ByteBuffer.wrap(batch);}
+            wire.clear();wire.limit(limit);
+            long before=System.nanoTime();
+            while(wire.hasRemaining()){
+                if(!channel.isOpen()||server.isClosed())throw new EOFException("Stream closed");
+                int written=channel.write(wire);
+                if(written>0)continue;
+                recordWait();
+                // Discard only whole unsent null packets; preserve video and any partial TS packet.
+                int keep=TsPacer.trimPadding(wire.position(),position,wire.limit());
+                if(keep<wire.limit()){recordPaddingSkip(wire.limit()-keep);wire.limit(keep);}
+                if(!wire.hasRemaining())break;
+                selector.select(20);selector.selectedKeys().clear();
+                if(Thread.currentThread().isInterrupted())throw new InterruptedException();
+            }
+            long after=System.nanoTime();recordWrite(after-before,wire.position(),after);if(completed!=null)recordSent(completed);client.inFlight=current;
             next+=ticks*tickNs;
+        }
         }
     }
     @Override public synchronized void close(){closed=true;for(LiveClient client:liveClients)try{client.socket.close();}catch(IOException ignored){}liveClients.clear();try{server.close();}catch(IOException ignored){}clients.shutdownNow();}

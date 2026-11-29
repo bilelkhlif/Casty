@@ -16,6 +16,12 @@ final class TsPacer {
         long cost=188L*8*1_000_000_000L;
         int count=(int)(credit/cost);credit-=count*cost;return count;
     }
+    // Preserve all real payload and finish any TS packet already partly sent.
+    static int trimPadding(int sent,int payloadEnd,int limit){
+        if(sent<0||payloadEnd<0||limit<sent||limit<payloadEnd||payloadEnd%188!=0||limit%188!=0)throw new IllegalArgumentException("TS trim");
+        int boundary=((sent+187)/188)*188;
+        return Math.max(payloadEnd,boundary);
+    }
     byte[] buffer(int packets){
         int size=packets*188;
         if(reusable.length<size)reusable=new byte[size];

@@ -42,6 +42,12 @@ public class TsSmoke {
         require(Math.abs(pacedBytes*8-60000000L)<188*8);
         require(TsPacer.boundedTicks(1)==1&&TsPacer.boundedTicks(3)==3&&TsPacer.boundedTicks(1000)==4);
         System.out.println("Turbo: bounded jitter catch-up preserves rate for short stalls");
+        require(TsPacer.trimPadding(0,0,188*8)==0);
+        require(TsPacer.trimPadding(17,188*3,188*8)==188*3);
+        require(TsPacer.trimPadding(188*3+1,188*3,188*8)==188*4);
+        require(TsPacer.trimPadding(188*4,188*3,188*8)==188*4);
+        require(TsPacer.trimPadding(188*8,188*3,188*8)==188*8);
+        System.out.println("Backpressure: retain video and partial TS packets, discard only unsent null tail");
         TsPacer reuse=new TsPacer(2_000_000L);
         byte[] scratch=reuse.buffer(10);
         java.util.Arrays.fill(scratch,(byte)0x2a);
