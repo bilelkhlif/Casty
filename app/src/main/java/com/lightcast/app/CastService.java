@@ -31,7 +31,7 @@ public final class CastService extends Service {
     private String avcInfo="waiting for SPS";
     private long lastTablesUs=-1,lastDiagnosticNs;
     private int framesSinceReport;
-    private long lastFrameNs,maxGapMs,maxKeyframeBytes,maxEncoderAgeUs;
+    private long lastFrameNs,maxGapMs,sessionMaxGapMs,maxKeyframeBytes,maxEncoderAgeUs;
     private boolean silentTrack;
     private long silentSamples;
     private static final byte[] SILENT_AAC={(byte)0x21,0x10,0x04,0x60,(byte)0x8c,0x1c};
@@ -151,7 +151,7 @@ public final class CastService extends Service {
                         double measured=framesSinceReport*1e9/(now-lastDiagnosticNs);
                         if(adaptive)adjustBitrate(measured);
                         encoderMs=ageCount==0?-1:ageSumUs/ageCount/1000;senderMs=server.senderMs();queueMs=server.queueMs();
-                        status=(videoOnly?"Turbo video-only":turbo?"AlphaSAT Turbo":hybrid?"AlphaSAT Hybrid":alpha?"AlphaSAT optimized":liveHint?"DLNA live":ultra?"Direct ultra":smooth?"Direct smooth":direct?"Direct original":"HLS")+" · "+w+" × "+h+" · "+String.format(java.util.Locale.US,"%.1f / %d fps · %.1f Mbps",measured,activeFps,activeBitrate/1e6)+(activeFps<requestedFps?" (requested "+requestedFps+")":"")+" · max frame gap "+maxGapMs+" ms · peak encode "+maxEncoderAgeUs/1000+" ms · max IDR "+maxKeyframeBytes/1024+" KiB · GOP "+gopSeconds+" s · "+server.diagnostics()+(alpha?" · "+avcInfo+" · PCR margin "+receiverLead+" ms · TS "+String.format(java.util.Locale.US,"%.2f Mbps",transportRate(activeBitrate)/1e6):"");
+                        status=(videoOnly?"Turbo video-only":turbo?"AlphaSAT Turbo":hybrid?"AlphaSAT Hybrid":alpha?"AlphaSAT optimized":liveHint?"DLNA live":ultra?"Direct ultra":smooth?"Direct smooth":direct?"Direct original":"HLS")+" · "+w+" × "+h+" · "+String.format(java.util.Locale.US,"%.1f / %d fps · %.1f Mbps",measured,activeFps,activeBitrate/1e6)+(activeFps<requestedFps?" (requested "+requestedFps+")":"")+" · max frame gap "+maxGapMs+" ms · session max frame gap "+sessionMaxGapMs+" ms · peak encode "+maxEncoderAgeUs/1000+" ms · max IDR "+maxKeyframeBytes/1024+" KiB · GOP "+gopSeconds+" s · "+server.diagnostics()+(alpha?" · "+avcInfo+" · PCR margin "+receiverLead+" ms · TS "+String.format(java.util.Locale.US,"%.2f Mbps",transportRate(activeBitrate)/1e6):"");
                     }
                     lastDiagnosticNs=now;framesSinceReport=0;maxGapMs=0;ageSumUs=0;ageCount=0;
                 }
@@ -234,7 +234,7 @@ public final class CastService extends Service {
                 boolean validAge=ageUs>=0&&ageUs<10000000;
                 if(validAge){ageSumUs+=ageUs;ageCount++;maxEncoderAgeUs=Math.max(maxEncoderAgeUs,ageUs);}
                 if(key)maxKeyframeBytes=Math.max(maxKeyframeBytes,data.length);
-                if(lastFrameNs!=0)maxGapMs=Math.max(maxGapMs,(frameNs-lastFrameNs)/1000000);lastFrameNs=frameNs;framesSinceReport++;
+                if(lastFrameNs!=0){long gap=(frameNs-lastFrameNs)/1000000;maxGapMs=Math.max(maxGapMs,gap);sessionMaxGapMs=Math.max(sessionMaxGapMs,gap);}lastFrameNs=frameNs;framesSinceReport++;
                 if(key&&(mux==null||(!smooth&&us-segmentStart>=segmentUs))){
                     if(mux!=null&&!direct)server.add((us-segmentStart)/1000000.0,mux.bytes());
                     mux=new TsMuxer(withAudio||silentTrack,continuity,alpha?receiverLead:ultra?90:smooth?180:0,alpha);segmentStart=us;syncRequested=false;lastTablesUs=us;

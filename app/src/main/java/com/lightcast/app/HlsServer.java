@@ -19,21 +19,24 @@ final class HlsServer implements AutoCloseable {
     private final boolean fast,direct,paced,ultra,liveHint,turbo;
     private volatile long lastSenderMs=-1,lastSenderNs;
     long senderMs(){return System.nanoTime()-lastSenderNs>3000000000L?-1:lastSenderMs;}
-    private void recordSent(Chunk chunk){if(chunk.captureUs>=0){lastSenderMs=Math.max(0,System.nanoTime()/1000-chunk.captureUs)/1000;lastSenderNs=System.nanoTime();}}
+    private void recordSent(Chunk chunk){recordQueueAge(chunk);if(chunk.captureUs>=0){lastSenderMs=Math.max(0,System.nanoTime()/1000-chunk.captureUs)/1000;lastSenderNs=System.nanoTime();}}
     synchronized long queueMs(){long max=-1;long now=System.nanoTime();for(LiveClient client:liveClients){Chunk first=client.queue.peek();if(first!=null)max=Math.max(max,(now-first.enqueuedNs)/1000000);else max=Math.max(max,0);if(client.inFlight!=null)max=Math.max(max,(now-client.inFlight.enqueuedNs)/1000000);}return max;}
     private volatile int transportRate=3000000;
     private boolean requestKeyframe;
-    private long maxWriteMs,maxPacingLateNs,catchupTicks,discardedTicks;
+    private long maxWriteMs,maxPacingLateNs,catchupTicks,discardedTicks,slowWrites,blockedWriteNs,maxQueueAgeMs,totalBytes,firstWriteNs,lastWriteNs;
+    private int sendBufferBytes;
     void setTransportRate(int rate){transportRate=rate;}
     synchronized boolean consumeKeyframeRequest(){boolean result=requestKeyframe;requestKeyframe=false;return result;}
-    private synchronized void recordWrite(long nanos){maxWriteMs=Math.max(maxWriteMs,nanos/1000000);}
+    private synchronized void recordWrite(long nanos,int bytes,long now){maxWriteMs=Math.max(maxWriteMs,nanos/1000000);if(nanos>=20_000_000L){slowWrites++;blockedWriteNs+=nanos;}if(firstWriteNs==0)firstWriteNs=now-nanos;lastWriteNs=now;totalBytes+=bytes;}
+    private synchronized void recordSendBuffer(int bytes){sendBufferBytes=bytes;}
+    private synchronized void recordQueueAge(Chunk chunk){maxQueueAgeMs=Math.max(maxQueueAgeMs,(System.nanoTime()-chunk.enqueuedNs)/1000000);}
     private synchronized void recordLate(long nanos,long recovered,long discarded){maxPacingLateNs=Math.max(maxPacingLateNs,nanos);catchupTicks+=recovered;discardedTicks+=discarded;}
     private final ArrayList<LiveClient> liveClients=new ArrayList<>();
     private final ByteArrayOutputStream bootstrap=new ByteArrayOutputStream();
     private boolean ready,closed;
     private int connections,overflows,maxQueue;
     synchronized int currentQueue(){int max=0;for(LiveClient client:liveClients)max=Math.max(max,client.queue.size());return max;}
-    synchronized String diagnostics(){return "GETs "+connections+" · queue "+maxQueue+"/64 · drops "+overflows+" · max socket write "+maxWriteMs+" ms · max pacing late "+(maxPacingLateNs/1000000)+" ms · recovered ticks "+catchupTicks+" · missed "+discardedTicks;}
+    synchronized String diagnostics(){return "GETs "+connections+" · queue "+maxQueue+"/64 · drops "+overflows+" · max socket write "+maxWriteMs+" ms · max pacing late "+(maxPacingLateNs/1000000)+" ms · recovered ticks "+catchupTicks+" · missed "+discardedTicks+" · TCP buffer "+sendBufferBytes/1024+" KiB · writes ≥20 ms "+slowWrites+" ("+blockedWriteNs/1000000+" ms total) · peak queue age "+maxQueueAgeMs+" ms · actual TS "+String.format(Locale.US,"%.2f Mbps",lastWriteNs>firstWriteNs?totalBytes*8000.0/(lastWriteNs-firstWriteNs):0.0);}
     private static final class Chunk {final byte[] data;final long captureUs,enqueuedNs;Chunk(byte[] d,long c){data=d;captureUs=c;enqueuedNs=System.nanoTime();}}
     private static final class LiveClient { final Socket socket; boolean waiting; volatile Chunk inFlight; final ArrayBlockingQueue<Chunk> queue=new ArrayBlockingQueue<>(64); LiveClient(Socket s){socket=s;} }
     synchronized boolean liveReady(){return ready;}
@@ -88,7 +91,8 @@ final class HlsServer implements AutoCloseable {
     }
     private void serveLive(Socket socket,boolean head)throws IOException{
         socket.setTcpNoDelay(true);
-        if(ultra)socket.setSendBufferSize(16384);
+        if(ultra)socket.setSendBufferSize(65536);
+        if(!head)recordSendBuffer(socket.getSendBufferSize());
         OutputStream out=socket.getOutputStream();
         String headers="HTTP/1.0 200 OK\r\nContent-Type: video/mp2t\r\nCache-Control: no-store\r\nConnection: close\r\n";
         if(liveHint)headers+="transferMode.dlna.org: Streaming\r\ncontentFeatures.dlna.org: "+Dlna.LIVE_FEATURES+"\r\nAccept-Ranges: none\r\n";
@@ -127,7 +131,7 @@ final class HlsServer implements AutoCloseable {
                 if(offset==current.data.length){if(current.captureUs>=0)completed=current;current=null;offset=0;}
             }
             TsPacer.fillNulls(batch,position,limit);
-            long before=System.nanoTime();out.write(batch,0,limit);out.flush();recordWrite(System.nanoTime()-before);if(completed!=null)recordSent(completed);client.inFlight=current;
+            long before=System.nanoTime();out.write(batch,0,limit);out.flush();long after=System.nanoTime();recordWrite(after-before,limit,after);if(completed!=null)recordSent(completed);client.inFlight=current;
             next+=ticks*tickNs;
         }
     }
