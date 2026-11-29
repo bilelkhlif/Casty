@@ -77,6 +77,7 @@ public class MainActivity extends Activity {
             runOnUiThread(()->{if(capturePending||CastService.running||android.os.SystemClock.elapsedRealtime()<startingUntil)return;capturePending=true;CastService.status="Waiting for screen-sharing permission...";pendingControl=control;pendingQuality=quality==480||quality==720?quality:1080;pendingFps=(fps==20||fps==25||fps==30||fps==50||fps==60)?fps:30;pendingMbps=Math.max(0,Math.min(8,mbps));pendingAdaptive=adaptive;pendingLead=receiverLead==0?0:60;pendingAudio=audio&&android.os.Build.VERSION.SDK_INT>=29;pendingMode=mode;pendingFill=fill;
                 if(pendingAudio&&checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},AUDIO);else askCapture();});
         }
+        @JavascriptInterface public void openBrowser(){runOnUiThread(()->startActivity(new Intent(MainActivity.this,DelayBrowserActivity.class)));}
         @JavascriptInterface public void syncPlayer(){runOnUiThread(()->{if(CastService.running)startActivity(new Intent(MainActivity.this,SyncPlayerActivity.class));else CastService.status="Start mirroring before opening the sync player.";});}
         @JavascriptInterface public void stop(){runOnUiThread(()->{startingUntil=0;stopService(new Intent(MainActivity.this,CastService.class));});}
     }
