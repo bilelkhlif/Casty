@@ -41,6 +41,7 @@ final class HlsServer implements AutoCloseable {
     private final ByteArrayOutputStream bootstrap=new ByteArrayOutputStream();
     private boolean ready,closed;
     private int connections,overflows,maxQueue;
+    synchronized long[] pressure(){return new long[]{blockedWriteNs,liveResyncs,overflows};}
     synchronized int currentQueue(){int max=0;for(LiveClient client:liveClients)max=Math.max(max,client.queue.size());return max;}
     synchronized String diagnostics(){return "GETs "+connections+" · queue "+maxQueue+"/64 · drops "+overflows+" · max socket write "+maxWriteMs+" ms · max pacing late "+(maxPacingLateNs/1000000)+" ms · recovered ticks "+catchupTicks+" · missed "+discardedTicks+" · TCP buffer "+sendBufferBytes/1024+" KiB · writes ≥20 ms "+slowWrites+" ("+blockedWriteNs/1000000+" ms total) · peak queue age "+maxQueueAgeMs+" ms · writable waits "+writeWaits+" · live resyncs "+liveResyncs+" · stale chunks skipped "+staleChunks+" · skipped padding "+skippedPaddingBytes/1024+" KiB · actual TS "+String.format(Locale.US,"%.2f Mbps",lastWriteNs>firstWriteNs?totalBytes*8000.0/(lastWriteNs-firstWriteNs):0.0);}
     private static final class Chunk {final byte[] data;final long captureUs,enqueuedNs;Chunk(byte[] d,long c){data=d;captureUs=c;enqueuedNs=System.nanoTime();}}
