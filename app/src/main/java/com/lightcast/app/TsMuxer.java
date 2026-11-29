@@ -94,6 +94,38 @@ final class TsMuxer {
         if(end<=start)return;append(out,new byte[]{0,0,0,1});out.write(bytes,start,end-start);
     }
     private static byte[] join(byte[] a,byte[] b){ByteArrayOutputStream out=new ByteArrayOutputStream(a.length+b.length);append(out,a);append(out,b);return out.toByteArray();}
+    // Read max_num_ref_frames from baseline/main/extended SPS; never rewrite the SPS.
+    // Unknown profiles or truncated data return -1.
+    static int maxReferenceFrames(byte[] nal){
+        for(int h=nalHeader(nal,0);h>=0;h=nalHeader(nal,h+1)){
+            if((nal[h]&31)!=7)continue;
+            int end=nalEnd(nal,nalHeader(nal,h+1));
+            ByteArrayOutputStream rbsp=new ByteArrayOutputStream();
+            int zeros=0;
+            for(int i=h+1;i<end;i++){
+                int v=nal[i]&255;
+                if(zeros>=2&&v==3){zeros=0;continue;}
+                rbsp.write(v);zeros=v==0?zeros+1:0;
+            }
+            try{
+                Bits bits=new Bits(rbsp.toByteArray());
+                int profile=bits.read(8);bits.read(8);bits.read(8);
+                if(profile!=66&&profile!=77&&profile!=88)return -1;
+                bits.ue();bits.ue();int poc=bits.ue();
+                if(poc==0)bits.ue();
+                else if(poc==1){bits.read(1);bits.ue();bits.ue();int cycle=bits.ue();if(cycle>255)return -1;for(int i=0;i<cycle;i++)bits.ue();}
+                else if(poc!=2)return -1;
+                int refs=bits.ue();return refs<=16?refs:-1;
+            }catch(IllegalArgumentException invalid){return -1;}
+        }
+        return -1;
+    }
+    private static final class Bits {
+        final byte[] bytes;int pos;
+        Bits(byte[] bytes){this.bytes=bytes;}
+        int read(int count){if(count<0||count>30||pos+count>bytes.length*8)throw new IllegalArgumentException("SPS bits");int n=0;for(int i=0;i<count;i++,pos++)n=(n<<1)|((bytes[pos/8]>>(7-pos%8))&1);return n;}
+        int ue(){int zeros=0;while(read(1)==0){if(++zeros>24)throw new IllegalArgumentException("SPS ue");}return (1<<zeros)-1+read(zeros);}
+    }
     static String describeSps(byte[] nal){for(int p=nalHeader(nal,0);p>=0;p=nalHeader(nal,p+1)){if((nal[p]&31)==7&&p+3<nal.length){int profile=nal[p+1]&255,flags=nal[p+2]&255,level=nal[p+3]&255;return "AVC "+(profile==66?((flags&0x40)!=0?"constrained baseline":"baseline"):"profile "+profile)+" L"+(level/10)+"."+(level%10);}}return "AVC SPS not detected";}
     void audio(byte[] raw,long us){
         int n=raw.length+7; if(n>8191)return;

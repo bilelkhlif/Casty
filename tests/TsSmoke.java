@@ -79,6 +79,11 @@ public class TsSmoke {
         }
         require(changed==3);
         System.out.println("Live recovery: true IDR detection and discontinuity flags preserve TS payload");
+        require(TsMuxer.maxReferenceFrames(new byte[]{0,0,0,1,0x67,66,0x40,31,(byte)0xf5})==1);
+        require(TsMuxer.maxReferenceFrames(new byte[]{0,0,0,1,0x67,66,0x40,31,(byte)0xf7})==2);
+        require(TsMuxer.maxReferenceFrames(new byte[]{0,0,0,1,0x67,66,0x40,31})==-1);
+        require(TsMuxer.maxReferenceFrames(nal)==-1);
+        System.out.println("AVC SPS: reference frame count verified without rewriting bitstream");
         byte[] aud=TsMuxer.withAud(nal);
         require(aud.length==nal.length+6&&aud[4]==9&&aud[5]==0x30);
         require(TsMuxer.withAud(aud)==aud);
