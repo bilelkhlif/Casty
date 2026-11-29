@@ -3,6 +3,13 @@ package com.lightcast.app;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.text.TextUtils;
+import java.util.Locale;
+import java.util.ArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.io.ByteArrayInputStream;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -22,16 +29,26 @@ public final class DelayBrowserActivity extends Activity {
     private final Handler handler=new Handler(Looper.getMainLooper());
     private WebView web;
     private FrameLayout root,fullscreen;
-    private LinearLayout layout;
+    private LinearLayout layout,top,tools;
+    private View progress;
+    private TextView shield,backButton,forwardButton;
+    private boolean immersive=false;
+    private volatile boolean blockAds=true;
+    private volatile String pageHost="";
+    private final AtomicInteger blocked=new AtomicInteger();
+    private final ArrayList<String> bookmarks=new ArrayList<>();
+    private static final int BG=0xff101521,PANEL=0xff1b2536,FG=0xffeef4ff,ACCENT=0xffa5c9ff,MUTED=0xffaebdd2;
+    private static final String[] AD_HOSTS={"doubleclick.net","googlesyndication.com","googleadservices.com","adservice.google.com","adnxs.com","adsrvr.org","adform.net","rubiconproject.com","pubmatic.com","openx.net","criteo.com","criteo.net","taboola.com","outbrain.com","adsafeprotected.com","amazon-adsystem.com","scorecardresearch.com","adtechus.com","advertising.com"};
     private EditText address;
     private TextView status;
-    private Button delayButton;
+    private TextView delayButton;
     private WebChromeClient.CustomViewCallback fullCallback;
     private int delayMs=1340;
     private String script="";
     private boolean alive=true,loaded=false;
     private final Runnable poll=new Runnable(){public void run(){
         if(!alive)return;
+        refreshChrome();
         if(loaded&&web!=null&&delayMs>0)web.evaluateJavascript(
             "typeof window.__castyAudioStatus==='function'?window.__castyAudioStatus():'Audio delay unavailable on this page'",
             value->{if(!alive)return;try{status.setText(new JSONArray("["+value+"]").optString(0,"Audio delay unavailable"));}catch(Exception ignored){}});
@@ -41,36 +58,57 @@ public final class DelayBrowserActivity extends Activity {
         super.onCreate(saved);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         delayMs=Math.max(0,Math.min(3000,getPreferences(MODE_PRIVATE).getInt("delayMs",1340)));
+        blockAds=getPreferences(MODE_PRIVATE).getBoolean("blockAds",true);
+        try{JSONArray savedMarks=new JSONArray(getPreferences(MODE_PRIVATE).getString("bookmarks","[]"));for(int i=0;i<savedMarks.length();i++){String url=savedMarks.optString(i);if(isWeb(Uri.parse(url)))bookmarks.add(url);}}catch(Exception ignored){}
+        getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);
         try(InputStream in=getAssets().open("delay-browser.js");ByteArrayOutputStream out=new ByteArrayOutputStream()){
             byte[] buffer=new byte[4096];int n;while((n=in.read(buffer))!=-1)out.write(buffer,0,n);
             script=new String(out.toByteArray(),StandardCharsets.UTF_8);
         }catch(Exception e){script="";}
-        root=new FrameLayout(this);root.setBackgroundColor(0xff0b101c);
-        layout=new LinearLayout(this);layout.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);
-        Button back=new Button(this);back.setText("‹");back.setContentDescription("Previous page");back.setOnClickListener(v->{if(web.canGoBack())web.goBack();else finish();});
-        address=new EditText(this);address.setSingleLine(true);address.setHint("Website or search");address.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);address.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_GO);
+        root=new FrameLayout(this);root.setBackgroundColor(BG);
+        layout=new LinearLayout(this);layout.setOrientation(LinearLayout.VERTICAL);layout.setBackgroundColor(BG);
+        layout.setFocusableInTouchMode(true);
+        top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);top.setPadding(dp(8),dp(6),dp(8),dp(6));
+        shield=action("◈","Ad blocker",v->toggleAds());shield.setTextColor(ACCENT);
+        address=new EditText(this);address.setSingleLine(true);address.setHint("Search or enter URL");address.setTextSize(15);address.setTextColor(FG);address.setHintTextColor(MUTED);
+        address.setBackground(pill(PANEL,22));address.setPadding(dp(14),0,dp(12),0);address.setSelectAllOnFocus(true);
+        address.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);address.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_GO);
         address.setOnEditorActionListener((v,id,event)->{if(id==android.view.inputmethod.EditorInfo.IME_ACTION_GO||(event!=null&&event.getKeyCode()==KeyEvent.KEYCODE_ENTER&&event.getAction()==KeyEvent.ACTION_DOWN)){navigate();return true;}return false;});
-        Button go=new Button(this);go.setText("Go");go.setOnClickListener(v->navigate());
-        top.addView(back);top.addView(address,new LinearLayout.LayoutParams(0,-2,1));top.addView(go);layout.addView(top);
-        LinearLayout tools=new LinearLayout(this);
-        delayButton=new Button(this);delayButton.setOnClickListener(v->chooseDelay());refreshDelay();
-        Button reload=new Button(this);reload.setText("Reload");reload.setOnClickListener(v->web.reload());
-        Button exit=new Button(this);exit.setText("Casty");exit.setOnClickListener(v->finish());
-        tools.addView(delayButton,new LinearLayout.LayoutParams(0,-2,1));tools.addView(reload);tools.addView(exit);layout.addView(tools);
-        status=new TextView(this);status.setTextColor(0xffb9caff);status.setPadding(12,6,12,8);status.setText("Open a site, then tap Play. Compatible HTML5 media only.");layout.addView(status);
+        TextView go=action("→","Go to address",v->navigate());
+        top.addView(shield,new LinearLayout.LayoutParams(dp(44),dp(48)));
+        top.addView(address,new LinearLayout.LayoutParams(0,dp(46),1));top.addView(go,new LinearLayout.LayoutParams(dp(44),dp(48)));layout.addView(top);
+        progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);
+        ((ProgressBar)progress).setMax(100);((ProgressBar)progress).setProgressTintList(android.content.res.ColorStateList.valueOf(ACCENT));progress.setVisibility(View.GONE);layout.addView(progress,new LinearLayout.LayoutParams(-1,dp(2)));
+        status=new TextView(this);status.setTextColor(MUTED);status.setTextSize(11);status.setPadding(dp(14),dp(3),dp(14),dp(4));status.setSingleLine(true);status.setEllipsize(TextUtils.TruncateAt.END);status.setText("Audio sync ready · tap to adjust");status.setOnClickListener(v->chooseDelay());
+        layout.addView(status);
+        tools=new LinearLayout(this);tools.setGravity(Gravity.CENTER_VERTICAL);tools.setPadding(dp(4),dp(4),dp(4),dp(4));tools.setBackgroundColor(BG);
+        backButton=action("‹","Back",v->{if(web.canGoBack())web.goBack();});
+        forwardButton=action("›","Forward",v->{if(web.canGoForward())web.goForward();});
+        TextView home=action("⌂","Home",v->home());
+        delayButton=action("","Adjust audio delay",v->chooseDelay());delayButton.setTextSize(13);delayButton.setTypeface(null,Typeface.BOLD);delayButton.setTextColor(ACCENT);delayButton.setBackground(pill(PANEL,20));refreshDelay();
+        TextView menu=action("⋮","Browser menu",v->showMenu(v));
+        tools.addView(backButton,new LinearLayout.LayoutParams(dp(44),dp(48)));
+        tools.addView(forwardButton,new LinearLayout.LayoutParams(dp(44),dp(48)));
+        tools.addView(home,new LinearLayout.LayoutParams(dp(44),dp(48)));
+        tools.addView(delayButton,new LinearLayout.LayoutParams(0,dp(44),1));
+        tools.addView(menu,new LinearLayout.LayoutParams(dp(48),dp(48)));
         web=new WebView(this);WebSettings settings=web.getSettings();
         settings.setJavaScriptEnabled(true);settings.setDomStorageEnabled(true);settings.setMediaPlaybackRequiresUserGesture(true);
         settings.setAllowFileAccess(false);settings.setAllowContentAccess(false);settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setSafeBrowsingEnabled(true);settings.setSupportMultipleWindows(false);settings.setJavaScriptCanOpenWindowsAutomatically(false);
         web.setWebViewClient(new WebViewClient(){
             @Override public boolean shouldOverrideUrlLoading(WebView view,WebResourceRequest request){return !isWeb(request.getUrl());}
-            @Override public void onPageStarted(WebView view,String url,android.graphics.Bitmap icon){loaded=false;status.setText("Loading…");}
+            @Override public WebResourceResponse shouldInterceptRequest(WebView view,WebResourceRequest req){
+                if(blockAds&&!req.isForMainFrame()&&isAdHost(req.getUrl().getHost(),pageHost)){blocked.incrementAndGet();return new WebResourceResponse("text/plain","UTF-8",new ByteArrayInputStream(new byte[0]));}
+                return null;
+            }
+            @Override public void onPageStarted(WebView view,String url,android.graphics.Bitmap icon){loaded=false;String host=Uri.parse(url).getHost();pageHost=host==null?"":host;blocked.set(0);status.setText("Loading…");refreshChrome();}
             @Override public void onPageFinished(WebView view,String url){
-                if(!isWeb(Uri.parse(url)))return;loaded=true;address.setText(url);installDelay();
+                if(!isWeb(Uri.parse(url))){refreshChrome();return;}loaded=true;if(!address.hasFocus())address.setText(url);installDelay();refreshChrome();
             }
         });
         web.setWebChromeClient(new WebChromeClient(){
+            @Override public void onProgressChanged(WebView v,int value){((ProgressBar)progress).setProgress(value);progress.setVisibility(value<100?View.VISIBLE:View.GONE);refreshChrome();}
             @Override public void onPermissionRequest(PermissionRequest req){req.deny();}
             @Override public void onShowCustomView(View view,CustomViewCallback callback){
                 if(fullscreen!=null){callback.onCustomViewHidden();return;}
@@ -80,10 +118,67 @@ public final class DelayBrowserActivity extends Activity {
             }
             @Override public void onHideCustomView(){leaveFullscreen();}
         });
-        layout.addView(web,new LinearLayout.LayoutParams(-1,0,1));root.addView(layout,new FrameLayout.LayoutParams(-1,-1));setContentView(root);
-        web.loadDataWithBaseURL(null,"<html><meta name='viewport' content='width=device-width,initial-scale=1'><body style='background:#0b101c;color:#e8efff;font:18px sans-serif;padding:20px'><h2>Casty browser</h2><p>Enter a website or search above. Play a video normally; compatible audio is delayed for your TV.</p><p>Some cross-origin players, embedded frames, DRM and protected video do not support this feature. Set Audio to 0 ms and reload if playback fails.</p></body></html>","text/html","UTF-8",null);
+        layout.addView(web,new LinearLayout.LayoutParams(-1,0,1));layout.addView(tools);root.addView(layout,new FrameLayout.LayoutParams(-1,-1));setContentView(root);layout.requestFocus();refreshChrome();
+        home();
         handler.postDelayed(poll,2500);
     }
+    private int dp(float value){return Math.round(value*getResources().getDisplayMetrics().density);}
+    private GradientDrawable pill(int color,int radius){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
+    private TextView action(String text,String description,View.OnClickListener click){
+        TextView v=new TextView(this);v.setText(text);v.setContentDescription(description);v.setTextColor(FG);v.setTextSize(24);v.setGravity(Gravity.CENTER);v.setMinHeight(dp(44));v.setFocusable(true);v.setClickable(true);v.setOnClickListener(click);return v;
+    }
+    private void refreshChrome(){
+        if(web==null)return;
+        backButton.setEnabled(web.canGoBack());backButton.setAlpha(web.canGoBack()?1f:0.35f);
+        forwardButton.setEnabled(web.canGoForward());forwardButton.setAlpha(web.canGoForward()?1f:0.35f);
+        shield.setTextColor(blockAds?ACCENT:MUTED);shield.setContentDescription(blockAds?"Ad blocking enabled, tap to disable":"Ad blocking disabled, tap to enable");
+    }
+    private static boolean hostMatches(String host,String domain){return host.equals(domain)||host.endsWith("."+domain);}
+    static boolean isAdHost(String host,String firstParty){
+        if(host==null)return false;host=host.toLowerCase(Locale.ROOT);if(host.endsWith("."))host=host.substring(0,host.length()-1);
+        for(String domain:AD_HOSTS)if(hostMatches(host,domain)&&!hostMatches(firstParty==null?"":firstParty.toLowerCase(Locale.ROOT),domain))return true;
+        return false;
+    }
+    private void toggleAds(){
+        blockAds=!blockAds;getPreferences(MODE_PRIVATE).edit().putBoolean("blockAds",blockAds).apply();refreshChrome();
+        Toast.makeText(this,blockAds?"Basic ad blocking on":"Ad blocking off",Toast.LENGTH_SHORT).show();if(loaded)web.reload();
+    }
+    private void home(){
+        loaded=false;address.setText("");layout.requestFocus();status.setText("Audio sync ready · tap to adjust");
+        web.loadDataWithBaseURL(null,"<html><meta name='viewport' content='width=device-width,initial-scale=1'><style>body{margin:0;background:#101521;color:#eef4ff;font:16px system-ui,sans-serif}main{max-width:420px;margin:auto;padding:54px 24px;text-align:center}h1{font-size:34px;margin:12px 0}p{color:#aebdd2;line-height:1.55}small{color:#a5c9ff}a{display:inline-block;color:#eef4ff;background:#1b2536;border-radius:16px;text-decoration:none;padding:16px 20px;margin:6px}</style><main><small>CASTY BROWSER</small><h1>Watch. Cast. Sync.</h1><p>Search above or open a website. Your audio delay stays ready while you watch.</p><a href='https://www.google.com/'>Google</a><a href='https://duckduckgo.com/'>DuckDuckGo</a><p><small>Audio delay and ad blocking are controlled from the toolbar.</small></p></main></html>","text/html","UTF-8",null);
+    }
+    private void showMenu(View anchor){
+        PopupMenu menu=new PopupMenu(this,anchor);
+        menu.getMenu().add(0,1,0,"Reload");
+        menu.getMenu().add(0,2,1,"Bookmarks");
+        menu.getMenu().add(0,3,2,"Add bookmark");
+        menu.getMenu().add(0,4,3,(blockAds?"Ad blocking on":"Ad blocking off")+" · "+blocked.get()+" blocked");
+        menu.getMenu().add(0,5,4,"Fullscreen browsing");
+        menu.getMenu().add(0,6,5,"Audio delay");
+        menu.getMenu().add(0,7,6,"Return to Casty");
+        menu.setOnMenuItemClickListener(item->{switch(item.getItemId()){
+            case 1:web.reload();break;
+            case 2:showBookmarks();break;
+            case 3:saveBookmark();break;
+            case 4:toggleAds();break;
+            case 5:enterImmersive();break;
+            case 6:chooseDelay();break;
+            case 7:finish();break;
+            default:return false;
+        }return true;});menu.show();
+    }
+    private void saveBookmark(){
+        String url=web.getUrl();if(url==null||!isWeb(Uri.parse(url)))return;
+        if(!bookmarks.contains(url)){bookmarks.add(url);persistBookmarks();}
+        Toast.makeText(this,"Bookmark saved",Toast.LENGTH_SHORT).show();
+    }
+    private void persistBookmarks(){getPreferences(MODE_PRIVATE).edit().putString("bookmarks",new JSONArray(bookmarks).toString()).apply();}
+    private void showBookmarks(){
+        if(bookmarks.isEmpty()){new AlertDialog.Builder(this).setTitle("Bookmarks").setMessage("Use the menu to save a page.").setPositiveButton("OK",null).show();return;}
+        String[] items=bookmarks.toArray(new String[0]);new AlertDialog.Builder(this).setTitle("Bookmarks").setItems(items,(d,i)->{address.setText(items[i]);navigate();}).setNeutralButton("Manage",(d,w)->new AlertDialog.Builder(this).setTitle("Remove bookmark").setItems(items,(dlg,i)->{bookmarks.remove(items[i]);persistBookmarks();}).setNegativeButton("Cancel",null).show()).setNegativeButton("Close",null).show();
+    }
+    private void enterImmersive(){if(fullscreen!=null)return;immersive=true;top.setVisibility(View.GONE);tools.setVisibility(View.GONE);status.setVisibility(View.GONE);getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN|View.SYSTEM_UI_FLAG_HIDE_NAVIGATION|View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);Toast.makeText(this,"Press Back to show browser controls",Toast.LENGTH_SHORT).show();}
+    private void exitImmersive(){immersive=false;top.setVisibility(View.VISIBLE);tools.setVisibility(View.VISIBLE);status.setVisibility(View.VISIBLE);getWindow().getDecorView().setSystemUiVisibility(0);}
     private static boolean isWeb(Uri uri){return uri!=null&&("https".equalsIgnoreCase(uri.getScheme())||"http".equalsIgnoreCase(uri.getScheme()))&&uri.getHost()!=null;}
     private void navigate(){
         String s=address.getText().toString().trim();if(s.isEmpty())return;
@@ -94,7 +189,7 @@ public final class DelayBrowserActivity extends Activity {
         }
         if(!isWeb(uri))return;
         InputMethodManager keyboard=(InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);if(keyboard!=null)keyboard.hideSoftInputFromWindow(address.getWindowToken(),0);
-        web.loadUrl(uri.toString());
+        address.setText(uri.toString());layout.requestFocus();web.loadUrl(uri.toString());
     }
     private void installDelay(){
         if(!loaded)return;
@@ -103,7 +198,7 @@ public final class DelayBrowserActivity extends Activity {
         status.setText("Tap Play on the page to activate delayed audio");
         web.evaluateJavascript("window.__castyRequestedDelay="+delayMs+";\n"+script,null);
     }
-    private void refreshDelay(){delayButton.setText("Audio +"+delayMs+" ms");}
+    private void refreshDelay(){delayButton.setText("♪  +"+delayMs+" ms");}
     private void chooseDelay(){
         LinearLayout content=new LinearLayout(this);content.setOrientation(LinearLayout.VERTICAL);content.setPadding(24,12,24,12);
         TextView label=new TextView(this);label.setText("Audio delay: "+delayMs+" ms");content.addView(label);
@@ -125,10 +220,10 @@ public final class DelayBrowserActivity extends Activity {
     }
     private void leaveFullscreen(){
         if(fullscreen==null)return;fullscreen.removeAllViews();root.removeView(fullscreen);fullscreen=null;layout.setVisibility(View.VISIBLE);
-        getWindow().getDecorView().setSystemUiVisibility(0);
+        if(immersive)enterImmersive();else getWindow().getDecorView().setSystemUiVisibility(0);
         WebChromeClient.CustomViewCallback callback=fullCallback;fullCallback=null;if(callback!=null)callback.onCustomViewHidden();
     }
-    @Override public void onBackPressed(){if(fullscreen!=null)leaveFullscreen();else if(web.canGoBack())web.goBack();else finish();}
+    @Override public void onBackPressed(){if(fullscreen!=null)leaveFullscreen();else if(immersive)exitImmersive();else if(web.canGoBack())web.goBack();else finish();}
     @Override protected void onPause(){super.onPause();if(web!=null)web.onPause();}
     @Override protected void onResume(){super.onResume();if(web!=null)web.onResume();}
     @Override protected void onDestroy(){alive=false;handler.removeCallbacksAndMessages(null);leaveFullscreen();if(web!=null){web.stopLoading();web.loadUrl("about:blank");web.destroy();web=null;}super.onDestroy();}
