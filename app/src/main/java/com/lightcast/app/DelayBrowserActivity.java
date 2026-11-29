@@ -33,6 +33,9 @@ public final class DelayBrowserActivity extends Activity {
     private View progress;
     private TextView shield,backButton,forwardButton;
     private boolean immersive=false;
+    private long inputTap;
+    private float touchX,touchY;
+    private static final String EDITABLE_TEST="(function(){var e=document.activeElement;while(e&&e.shadowRoot&&e.shadowRoot.activeElement)e=e.shadowRoot.activeElement;if(!e||e.disabled||e.readOnly||e.inputMode==='none')return false;if(e.isContentEditable||e.tagName==='TEXTAREA')return true;return e.tagName==='INPUT'&&/^(text|search|url|tel|email|password|number)$/.test(e.type);})()";
     private volatile boolean blockAds=true;
     private volatile String pageHost="";
     private final AtomicInteger blocked=new AtomicInteger();
@@ -57,6 +60,7 @@ public final class DelayBrowserActivity extends Activity {
     @Override public void onCreate(Bundle saved){
         super.onCreate(saved);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE|WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         delayMs=Math.max(0,Math.min(3000,getPreferences(MODE_PRIVATE).getInt("delayMs",1340)));
         blockAds=getPreferences(MODE_PRIVATE).getBoolean("blockAds",true);
         try{JSONArray savedMarks=new JSONArray(getPreferences(MODE_PRIVATE).getString("bookmarks","[]"));for(int i=0;i<savedMarks.length();i++){String url=savedMarks.optString(i);if(isWeb(Uri.parse(url)))bookmarks.add(url);}}catch(Exception ignored){}
@@ -67,7 +71,7 @@ public final class DelayBrowserActivity extends Activity {
         }catch(Exception e){script="";}
         root=new FrameLayout(this);root.setBackgroundColor(BG);
         layout=new LinearLayout(this);layout.setOrientation(LinearLayout.VERTICAL);layout.setBackgroundColor(BG);
-        layout.setFocusableInTouchMode(true);
+        layout.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
         top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);top.setPadding(dp(8),dp(6),dp(8),dp(6));
         shield=action("◈","Ad blocker",v->toggleAds());shield.setTextColor(ACCENT);
         address=new EditText(this);address.setSingleLine(true);address.setHint("Search or enter URL");address.setTextSize(15);address.setTextColor(FG);address.setHintTextColor(MUTED);
@@ -92,7 +96,21 @@ public final class DelayBrowserActivity extends Activity {
         tools.addView(home,new LinearLayout.LayoutParams(dp(44),dp(48)));
         tools.addView(delayButton,new LinearLayout.LayoutParams(0,dp(44),1));
         tools.addView(menu,new LinearLayout.LayoutParams(dp(48),dp(48)));
-        web=new WebView(this);WebSettings settings=web.getSettings();
+        web=new WebView(this);
+        web.setFocusable(true);web.setFocusableInTouchMode(true);
+        web.setOnTouchListener((v,event)->{
+            if(event.getActionMasked()==MotionEvent.ACTION_DOWN){
+                inputTap++;touchX=event.getX();touchY=event.getY();
+                if(!web.hasFocus())web.requestFocus(View.FOCUS_DOWN);
+            }else if(event.getActionMasked()==MotionEvent.ACTION_UP){
+                float slop=ViewConfiguration.get(this).getScaledTouchSlop();
+                if(Math.abs(event.getX()-touchX)<=slop&&Math.abs(event.getY()-touchY)<=slop){
+                    long tap=inputTap;handler.postDelayed(()->ensureEditableKeyboard(tap),160);
+                }
+            }else if(event.getActionMasked()==MotionEvent.ACTION_CANCEL)inputTap++;
+            return false; // Keep all native WebView touch handling.
+        });
+        WebSettings settings=web.getSettings();
         settings.setJavaScriptEnabled(true);settings.setDomStorageEnabled(true);settings.setMediaPlaybackRequiresUserGesture(true);
         settings.setAllowFileAccess(false);settings.setAllowContentAccess(false);settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setSafeBrowsingEnabled(true);settings.setSupportMultipleWindows(false);settings.setJavaScriptCanOpenWindowsAutomatically(false);
@@ -102,7 +120,7 @@ public final class DelayBrowserActivity extends Activity {
                 if(blockAds&&!req.isForMainFrame()&&isAdHost(req.getUrl().getHost(),pageHost)){blocked.incrementAndGet();return new WebResourceResponse("text/plain","UTF-8",new ByteArrayInputStream(new byte[0]));}
                 return null;
             }
-            @Override public void onPageStarted(WebView view,String url,android.graphics.Bitmap icon){loaded=false;String host=Uri.parse(url).getHost();pageHost=host==null?"":host;blocked.set(0);status.setText("Loading…");refreshChrome();}
+            @Override public void onPageStarted(WebView view,String url,android.graphics.Bitmap icon){loaded=false;inputTap++;String host=Uri.parse(url).getHost();pageHost=host==null?"":host;blocked.set(0);status.setText("Loading…");refreshChrome();}
             @Override public void onPageFinished(WebView view,String url){
                 if(!isWeb(Uri.parse(url))){refreshChrome();return;}loaded=true;if(!address.hasFocus())address.setText(url);installDelay();refreshChrome();
             }
@@ -118,14 +136,26 @@ public final class DelayBrowserActivity extends Activity {
             }
             @Override public void onHideCustomView(){leaveFullscreen();}
         });
-        layout.addView(web,new LinearLayout.LayoutParams(-1,0,1));layout.addView(tools);root.addView(layout,new FrameLayout.LayoutParams(-1,-1));setContentView(root);layout.requestFocus();refreshChrome();
+        layout.addView(web,new LinearLayout.LayoutParams(-1,0,1));layout.addView(tools);root.addView(layout,new FrameLayout.LayoutParams(-1,-1));setContentView(root);web.requestFocus();refreshChrome();
         home();
         handler.postDelayed(poll,2500);
+    }
+    private void ensureEditableKeyboard(long tap){
+        if(!alive||tap!=inputTap||web==null||!web.hasFocus()||!web.hasWindowFocus()||fullscreen!=null||address.hasFocus())return;
+        // Ask the page only whether its focused element is editable, never read typed content.
+        web.evaluateJavascript(EDITABLE_TEST,result->{
+            if(!alive||tap!=inputTap||web==null||!web.hasFocus()||!web.hasWindowFocus()||fullscreen!=null||address.hasFocus())return;
+            if(!"true".equals(result))return;
+            // Immersive fullscreen can prevent adjustResize on older Android versions.
+            if(immersive)exitImmersive();
+            InputMethodManager ime=(InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);
+            if(ime!=null)ime.showSoftInput(web,InputMethodManager.SHOW_IMPLICIT);
+        });
     }
     private int dp(float value){return Math.round(value*getResources().getDisplayMetrics().density);}
     private GradientDrawable pill(int color,int radius){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
     private TextView action(String text,String description,View.OnClickListener click){
-        TextView v=new TextView(this);v.setText(text);v.setContentDescription(description);v.setTextColor(FG);v.setTextSize(24);v.setGravity(Gravity.CENTER);v.setMinHeight(dp(44));v.setFocusable(true);v.setClickable(true);v.setOnClickListener(click);return v;
+        TextView v=new TextView(this);v.setText(text);v.setContentDescription(description);v.setTextColor(FG);v.setTextSize(24);v.setGravity(Gravity.CENTER);v.setMinHeight(dp(44));v.setFocusable(true);v.setFocusableInTouchMode(false);v.setClickable(true);v.setOnClickListener(click);return v;
     }
     private void refreshChrome(){
         if(web==null)return;
@@ -144,7 +174,7 @@ public final class DelayBrowserActivity extends Activity {
         Toast.makeText(this,blockAds?"Basic ad blocking on":"Ad blocking off",Toast.LENGTH_SHORT).show();if(loaded)web.reload();
     }
     private void home(){
-        loaded=false;address.setText("");layout.requestFocus();status.setText("Audio sync ready · tap to adjust");
+        loaded=false;inputTap++;address.setText("");web.requestFocus();status.setText("Audio sync ready · tap to adjust");
         web.loadDataWithBaseURL(null,"<html><meta name='viewport' content='width=device-width,initial-scale=1'><style>body{margin:0;background:#101521;color:#eef4ff;font:16px system-ui,sans-serif}main{max-width:420px;margin:auto;padding:54px 24px;text-align:center}h1{font-size:34px;margin:12px 0}p{color:#aebdd2;line-height:1.55}small{color:#a5c9ff}a{display:inline-block;color:#eef4ff;background:#1b2536;border-radius:16px;text-decoration:none;padding:16px 20px;margin:6px}</style><main><small>CASTY BROWSER</small><h1>Watch. Cast. Sync.</h1><p>Search above or open a website. Your audio delay stays ready while you watch.</p><a href='https://www.google.com/'>Google</a><a href='https://duckduckgo.com/'>DuckDuckGo</a><p><small>Audio delay and ad blocking are controlled from the toolbar.</small></p></main></html>","text/html","UTF-8",null);
     }
     private void showMenu(View anchor){
@@ -189,7 +219,7 @@ public final class DelayBrowserActivity extends Activity {
         }
         if(!isWeb(uri))return;
         InputMethodManager keyboard=(InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);if(keyboard!=null)keyboard.hideSoftInputFromWindow(address.getWindowToken(),0);
-        address.setText(uri.toString());layout.requestFocus();web.loadUrl(uri.toString());
+        inputTap++;address.setText(uri.toString());web.requestFocus();web.loadUrl(uri.toString());
     }
     private void installDelay(){
         if(!loaded)return;
@@ -219,12 +249,12 @@ public final class DelayBrowserActivity extends Activity {
         else web.evaluateJavascript("window.__castyRequestedDelay="+next+";if(typeof window.__castySetAudioDelay==='function')window.__castySetAudioDelay("+next+");",null);
     }
     private void leaveFullscreen(){
-        if(fullscreen==null)return;fullscreen.removeAllViews();root.removeView(fullscreen);fullscreen=null;layout.setVisibility(View.VISIBLE);
+        if(fullscreen==null)return;fullscreen.removeAllViews();root.removeView(fullscreen);fullscreen=null;layout.setVisibility(View.VISIBLE);web.requestFocus();
         if(immersive)enterImmersive();else getWindow().getDecorView().setSystemUiVisibility(0);
         WebChromeClient.CustomViewCallback callback=fullCallback;fullCallback=null;if(callback!=null)callback.onCustomViewHidden();
     }
     @Override public void onBackPressed(){if(fullscreen!=null)leaveFullscreen();else if(immersive)exitImmersive();else if(web.canGoBack())web.goBack();else finish();}
-    @Override protected void onPause(){super.onPause();if(web!=null)web.onPause();}
+    @Override protected void onPause(){super.onPause();inputTap++;if(web!=null)web.onPause();}
     @Override protected void onResume(){super.onResume();if(web!=null)web.onResume();}
     @Override protected void onDestroy(){alive=false;handler.removeCallbacksAndMessages(null);leaveFullscreen();if(web!=null){web.stopLoading();web.loadUrl("about:blank");web.destroy();web=null;}super.onDestroy();}
 }
