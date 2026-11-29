@@ -99,6 +99,7 @@ final class HlsServer implements AutoCloseable {
         }}catch(InterruptedException e){Thread.currentThread().interrupt();}finally{unregister(client);}
     }
     private void servePaced(LiveClient client,OutputStream out)throws IOException,InterruptedException{
+        try{android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);}catch(Exception ignored){}
         // Start at a freshly requested IDR, not a stale cached GOP.
         Chunk current=client.queue.poll(5,TimeUnit.SECONDS);if(current==null)return;client.inFlight=current;
         int offset=0;

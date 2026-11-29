@@ -31,7 +31,7 @@ public final class CastService extends Service {
     private String avcInfo="waiting for SPS";
     private long lastTablesUs=-1,lastDiagnosticNs;
     private int framesSinceReport;
-    private long lastFrameNs,maxGapMs;
+    private long lastFrameNs,maxGapMs,maxKeyframeBytes,maxEncoderAgeUs;
     private boolean silentTrack;
     private long silentSamples;
     private static final byte[] SILENT_AAC={(byte)0x21,0x10,0x04,0x60,(byte)0x8c,0x1c};
@@ -50,7 +50,7 @@ public final class CastService extends Service {
     @Override public int onStartCommand(Intent i,int flags,int startId){
         if(i!=null&&"stop".equals(i.getAction())){stopSelf();return START_NOT_STICKY;}
         if(i==null||active)return START_NOT_STICKY;
-        control=i.getStringExtra("control");withAudio=Build.VERSION.SDK_INT>=29&&i.getBooleanExtra("audio",false);int quality=i.getIntExtra("quality",1080);String mode=i.getStringExtra("mode");turbo=true;videoOnly="videoonly".equals(mode)&&!withAudio;hybrid=turbo||"hybrid".equals(mode);alpha=hybrid||"alpha".equals(mode);liveHint=alpha||"live".equals(mode);receiverLead=Math.max(0,Math.min(180,i.getIntExtra("receiverLead",0)));ultra=liveHint||"ultra".equals(mode);smooth=ultra||"smooth".equals(mode);direct=smooth||"direct".equals(mode);fast=!"stable".equals(mode);fill=i.getBooleanExtra("fill",false);segmentUs=smooth?1000000:fast?250000:750000;
+        control=i.getStringExtra("control");withAudio=Build.VERSION.SDK_INT>=29&&i.getBooleanExtra("audio",false);int quality=i.getIntExtra("quality",1080);String mode=i.getStringExtra("mode");turbo=true;videoOnly="videoonly".equals(mode)&&!withAudio;hybrid=turbo||"hybrid".equals(mode);alpha=hybrid||"alpha".equals(mode);liveHint=alpha||"live".equals(mode);receiverLead=Math.max(0,Math.min(180,i.getIntExtra("receiverLead",60)));ultra=liveHint||"ultra".equals(mode);smooth=ultra||"smooth".equals(mode);direct=smooth||"direct".equals(mode);fast=!"stable".equals(mode);fill=i.getBooleanExtra("fill",false);segmentUs=smooth?1000000:fast?250000:750000;
         requestedFps=i.getIntExtra("fps",smooth?25:20);requestedMbps=i.getIntExtra("mbps",0);adaptive=smooth&&i.getBooleanExtra("adaptive",false);
         Intent data=i.getParcelableExtra("data");int result=i.getIntExtra("result",Activity.RESULT_CANCELED);
         NotificationManager nm=getSystemService(NotificationManager.class);nm.createNotificationChannel(new NotificationChannel("cast","Screen casting",NotificationManager.IMPORTANCE_LOW));
@@ -63,7 +63,7 @@ public final class CastService extends Service {
     }
     private void runCapture(int result,Intent data,int quality){
         String failure=null;
-        try{
+        try{try{android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);}catch(Exception ignored){}
             if(data==null||control==null)throw new IllegalArgumentException("Missing consent or receiver");
             projection=getSystemService(MediaProjectionManager.class).getMediaProjection(result,data);
             if(projection==null)throw new IllegalStateException("Screen capture permission unavailable");
@@ -151,7 +151,7 @@ public final class CastService extends Service {
                         double measured=framesSinceReport*1e9/(now-lastDiagnosticNs);
                         if(adaptive)adjustBitrate(measured);
                         encoderMs=ageCount==0?-1:ageSumUs/ageCount/1000;senderMs=server.senderMs();queueMs=server.queueMs();
-                        status=(videoOnly?"Turbo video-only":turbo?"AlphaSAT Turbo":hybrid?"AlphaSAT Hybrid":alpha?"AlphaSAT optimized":liveHint?"DLNA live":ultra?"Direct ultra":smooth?"Direct smooth":direct?"Direct original":"HLS")+" · "+w+" × "+h+" · "+String.format(java.util.Locale.US,"%.1f / %d fps · %.1f Mbps",measured,activeFps,activeBitrate/1e6)+(activeFps<requestedFps?" (requested "+requestedFps+")":"")+" · max frame gap "+maxGapMs+" ms · "+server.diagnostics()+(alpha?" · "+avcInfo+" · PCR margin "+receiverLead+" ms · TS "+String.format(java.util.Locale.US,"%.2f Mbps",transportRate(activeBitrate)/1e6):"");
+                        status=(videoOnly?"Turbo video-only":turbo?"AlphaSAT Turbo":hybrid?"AlphaSAT Hybrid":alpha?"AlphaSAT optimized":liveHint?"DLNA live":ultra?"Direct ultra":smooth?"Direct smooth":direct?"Direct original":"HLS")+" · "+w+" × "+h+" · "+String.format(java.util.Locale.US,"%.1f / %d fps · %.1f Mbps",measured,activeFps,activeBitrate/1e6)+(activeFps<requestedFps?" (requested "+requestedFps+")":"")+" · max frame gap "+maxGapMs+" ms · peak encode "+maxEncoderAgeUs/1000+" ms · max IDR "+maxKeyframeBytes/1024+" KiB · "+server.diagnostics()+(alpha?" · "+avcInfo+" · PCR margin "+receiverLead+" ms · TS "+String.format(java.util.Locale.US,"%.2f Mbps",transportRate(activeBitrate)/1e6):"");
                     }
                     lastDiagnosticNs=now;framesSinceReport=0;maxGapMs=0;ageSumUs=0;ageCount=0;
                 }
@@ -232,7 +232,8 @@ public final class CastService extends Service {
                 boolean key=(info.flags&MediaCodec.BUFFER_FLAG_KEY_FRAME)!=0;
                 long frameNs=System.nanoTime();long ageUs=frameNs/1000-info.presentationTimeUs;
                 boolean validAge=ageUs>=0&&ageUs<10000000;
-                if(validAge){ageSumUs+=ageUs;ageCount++;}
+                if(validAge){ageSumUs+=ageUs;ageCount++;maxEncoderAgeUs=Math.max(maxEncoderAgeUs,ageUs);}
+                if(key)maxKeyframeBytes=Math.max(maxKeyframeBytes,data.length);
                 if(lastFrameNs!=0)maxGapMs=Math.max(maxGapMs,(frameNs-lastFrameNs)/1000000);lastFrameNs=frameNs;framesSinceReport++;
                 if(key&&(mux==null||(!smooth&&us-segmentStart>=segmentUs))){
                     if(mux!=null&&!direct)server.add((us-segmentStart)/1000000.0,mux.bytes());
