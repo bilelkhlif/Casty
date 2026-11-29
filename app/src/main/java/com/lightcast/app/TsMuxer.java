@@ -31,6 +31,25 @@ final class TsMuxer {
         for(int i=24;i>=0;i-=8)s.write(crc>>>i);
         packetize(pid,s.toByteArray(),-1,false);
     }
+    // A jump to a new IDR may skip continuity counters and PCR time.
+    // Mark the first packet of each program PID without changing packet length or payload.
+    static byte[] markDiscontinuity(byte[] stream){
+        byte[] copy=stream.clone();
+        boolean pat=false,pmt=false,video=false;
+        for(int p=0;p+188<=copy.length;p+=188){
+            int pid=((copy[p+1]&31)<<8)|(copy[p+2]&255);
+            if(copy[p]!=0x47||(copy[p+3]&0x20)==0||(copy[p+4]&255)<1)continue;
+            if(pid==0&&!pat){copy[p+5]|=(byte)0x80;pat=true;}
+            else if(pid==PMT&&!pmt){copy[p+5]|=(byte)0x80;pmt=true;}
+            else if(pid==VIDEO&&!video){copy[p+5]|=(byte)0x80;video=true;}
+            if(pat&&pmt&&video)break;
+        }
+        return copy;
+    }
+    static boolean hasIdr(byte[] nal){
+        for(int h=nalHeader(nal,0);h>=0;h=nalHeader(nal,h+1))if((nal[h]&31)==5)return true;
+        return false;
+    }
     void video(byte[] nal,long us,boolean key){pes(VIDEO,0xe0,accessUnits?withAud(nal):nal,us,key);}
     // An AUD allows the receiver to recognize access-unit boundaries before the next picture.
     static byte[] withAud(byte[] nal){

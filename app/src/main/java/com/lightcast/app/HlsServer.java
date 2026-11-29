@@ -18,7 +18,8 @@ final class HlsServer implements AutoCloseable {
     private final InetAddress receiver;
     private final InetAddress local;
     private long next;
-    private final boolean fast,direct,paced,ultra,liveHint,turbo;
+    private final boolean fast,direct,paced,ultra,liveHint,turbo,liveRecovery;
+    private static final long RECOVERY_AGE_NS=450_000_000L, RECOVERY_COOLDOWN_NS=1_000_000_000L;
     private volatile long lastSenderMs=-1,lastSenderNs;
     long senderMs(){return System.nanoTime()-lastSenderNs>3000000000L?-1:lastSenderMs;}
     private void recordSent(Chunk chunk){recordQueueAge(chunk);if(chunk.captureUs>=0){lastSenderMs=Math.max(0,System.nanoTime()/1000-chunk.captureUs)/1000;lastSenderNs=System.nanoTime();}}
@@ -27,7 +28,7 @@ final class HlsServer implements AutoCloseable {
     private boolean requestKeyframe;
     private long maxWriteMs,maxPacingLateNs,catchupTicks,discardedTicks,slowWrites,blockedWriteNs,maxQueueAgeMs,totalBytes,firstWriteNs,lastWriteNs;
     private int sendBufferBytes;
-    private long skippedPaddingBytes,writeWaits;
+    private long skippedPaddingBytes,writeWaits,liveResyncs,staleChunks;
     void setTransportRate(int rate){transportRate=rate;}
     synchronized boolean consumeKeyframeRequest(){boolean result=requestKeyframe;requestKeyframe=false;return result;}
     private synchronized void recordWrite(long nanos,int bytes,long now){maxWriteMs=Math.max(maxWriteMs,nanos/1000000);if(nanos>=20_000_000L){slowWrites++;blockedWriteNs+=nanos;}if(firstWriteNs==0)firstWriteNs=now-nanos;lastWriteNs=now;totalBytes+=bytes;}
@@ -41,9 +42,9 @@ final class HlsServer implements AutoCloseable {
     private boolean ready,closed;
     private int connections,overflows,maxQueue;
     synchronized int currentQueue(){int max=0;for(LiveClient client:liveClients)max=Math.max(max,client.queue.size());return max;}
-    synchronized String diagnostics(){return "GETs "+connections+" · queue "+maxQueue+"/64 · drops "+overflows+" · max socket write "+maxWriteMs+" ms · max pacing late "+(maxPacingLateNs/1000000)+" ms · recovered ticks "+catchupTicks+" · missed "+discardedTicks+" · TCP buffer "+sendBufferBytes/1024+" KiB · writes ≥20 ms "+slowWrites+" ("+blockedWriteNs/1000000+" ms total) · peak queue age "+maxQueueAgeMs+" ms · writable waits "+writeWaits+" · skipped padding "+skippedPaddingBytes/1024+" KiB · actual TS "+String.format(Locale.US,"%.2f Mbps",lastWriteNs>firstWriteNs?totalBytes*8000.0/(lastWriteNs-firstWriteNs):0.0);}
+    synchronized String diagnostics(){return "GETs "+connections+" · queue "+maxQueue+"/64 · drops "+overflows+" · max socket write "+maxWriteMs+" ms · max pacing late "+(maxPacingLateNs/1000000)+" ms · recovered ticks "+catchupTicks+" · missed "+discardedTicks+" · TCP buffer "+sendBufferBytes/1024+" KiB · writes ≥20 ms "+slowWrites+" ("+blockedWriteNs/1000000+" ms total) · peak queue age "+maxQueueAgeMs+" ms · writable waits "+writeWaits+" · live resyncs "+liveResyncs+" · stale chunks skipped "+staleChunks+" · skipped padding "+skippedPaddingBytes/1024+" KiB · actual TS "+String.format(Locale.US,"%.2f Mbps",lastWriteNs>firstWriteNs?totalBytes*8000.0/(lastWriteNs-firstWriteNs):0.0);}
     private static final class Chunk {final byte[] data;final long captureUs,enqueuedNs;Chunk(byte[] d,long c){data=d;captureUs=c;enqueuedNs=System.nanoTime();}}
-    private static final class LiveClient { final Socket socket; boolean waiting; volatile Chunk inFlight; final ArrayBlockingQueue<Chunk> queue=new ArrayBlockingQueue<>(64); LiveClient(Socket s){socket=s;} }
+    private static final class LiveClient { final Socket socket; boolean waiting,recovering; long lastRecoveryNs; volatile Chunk inFlight; final ArrayBlockingQueue<Chunk> queue=new ArrayBlockingQueue<>(64); LiveClient(Socket s){socket=s;} }
     synchronized boolean liveReady(){return ready;}
     void publish(byte[] data,boolean key){publish(data,key,-1);}
     synchronized void publish(byte[] data,boolean key,long captureUs){
@@ -52,12 +53,33 @@ final class HlsServer implements AutoCloseable {
         if(!paced&&ready){if(bootstrap.size()+data.length<=4*1024*1024)bootstrap.write(data,0,data.length);else{bootstrap.reset();ready=false;}}
         if(liveClients.isEmpty())return;
         Chunk chunk=new Chunk(data,captureUs);
-        Iterator<LiveClient> it=liveClients.iterator();while(it.hasNext()){LiveClient client=it.next();if(client.waiting){if(!key)continue;client.waiting=false;}if(!client.queue.offer(chunk)){overflows++;it.remove();try{client.socket.close();}catch(IOException ignored){}}else maxQueue=Math.max(maxQueue,client.queue.size());}
+        Iterator<LiveClient> it=liveClients.iterator();
+        while(it.hasNext()){
+            LiveClient client=it.next();
+            Chunk oldest=client.queue.peek();
+            long now=System.nanoTime();
+            if(liveRecovery&&!client.waiting&&oldest!=null&&
+                (client.queue.size()>=48||(now-oldest.enqueuedNs>=RECOVERY_AGE_NS&&now-client.lastRecoveryNs>=RECOVERY_COOLDOWN_NS))){
+                // Keep any in-flight access unit intact; only skip unsent complete chunks.
+                ArrayList<Chunk> discarded=new ArrayList<>();
+                client.queue.drainTo(discarded);staleChunks+=discarded.size();
+                client.waiting=true;client.recovering=true;client.lastRecoveryNs=now;liveResyncs++;
+                if(!key)requestKeyframe=true;
+            }
+            Chunk nextChunk=chunk;
+            if(client.waiting){
+                if(!key){if(client.recovering)staleChunks++;continue;}
+                if(client.recovering)nextChunk=new Chunk(TsMuxer.markDiscontinuity(data),captureUs);
+                client.waiting=false;client.recovering=false;
+            }
+            if(!client.queue.offer(nextChunk)){overflows++;it.remove();try{client.socket.close();}catch(IOException ignored){}}
+            else maxQueue=Math.max(maxQueue,client.queue.size());
+        }
     }
     private synchronized boolean register(LiveClient client){if(closed||liveClients.size()>=2)return false;if(paced){client.waiting=true;requestKeyframe=true;}else if(ready&&bootstrap.size()>0)client.queue.offer(new Chunk(bootstrap.toByteArray(),-1));liveClients.add(client);connections++;return true;}
     private synchronized void unregister(LiveClient client){liveClients.remove(client);}
-    HlsServer(String control,boolean fast,boolean direct,boolean paced,boolean ultra,boolean liveHint,boolean turbo)throws Exception{
-        this.fast=fast;this.direct=direct;this.paced=paced;this.ultra=ultra;this.liveHint=liveHint;this.turbo=turbo;
+    HlsServer(String control,boolean fast,boolean direct,boolean paced,boolean ultra,boolean liveHint,boolean turbo,boolean liveRecovery)throws Exception{
+        this.fast=fast;this.direct=direct;this.paced=paced;this.ultra=ultra;this.liveHint=liveHint;this.turbo=turbo;this.liveRecovery=liveRecovery;
         URL url=new URL(control);receiver=InetAddress.getByName(url.getHost());
         local=Dlna.localAddress(receiver,url.getPort()==-1?80:url.getPort());
         if(local.isAnyLocalAddress()||local.isLoopbackAddress())throw new IOException("No local route to receiver");

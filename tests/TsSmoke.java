@@ -66,6 +66,17 @@ public class TsSmoke {
         for(int p=0;p<avBytes.length;p+=188){int pid=((avBytes[p+1]&31)<<8)|(avBytes[p+2]&255);if(pid==0x102)audioSeen=true;}
         require(audioSeen);
         byte[] nal={0,0,0,1,0x65,1,2,3};
+        require(TsMuxer.hasIdr(nal));
+        require(!TsMuxer.hasIdr(new byte[]{0,0,0,1,0x41,1,2}));
+        TsMuxer resync=new TsMuxer(false,new int[8192],0,true);
+        resync.video(nal,1000000,true);byte[] original=resync.takeBytes(),marked=TsMuxer.markDiscontinuity(original);
+        require(original.length==marked.length&&original!=marked);
+        int changed=0;
+        for(int i=0;i<original.length;i++){
+            if(original[i]!=marked[i]){require(i%188==5&&(marked[i]&255)==((original[i]&255)|128));changed++;}
+        }
+        require(changed==3);
+        System.out.println("Live recovery: true IDR detection and discontinuity flags preserve TS payload");
         byte[] aud=TsMuxer.withAud(nal);
         require(aud.length==nal.length+6&&aud[4]==9&&aud[5]==0x30);
         require(TsMuxer.withAud(aud)==aud);
