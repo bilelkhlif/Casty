@@ -27,7 +27,7 @@ public final class CastService extends Service {
     private ScreenCanvas canvas;
     private boolean direct,fast,fill,smooth,adaptive,ultra,liveHint,alpha,hybrid,turbo,videoOnly;
     private int requestedFps,requestedMbps,activeFps,activeBitrate,initialBitrate;
-    private int badWindows,goodWindows,receiverLead;
+    private int badWindows,goodWindows,receiverLead,gopSeconds;
     private String avcInfo="waiting for SPS";
     private long lastTablesUs=-1,lastDiagnosticNs;
     private int framesSinceReport;
@@ -50,7 +50,7 @@ public final class CastService extends Service {
     @Override public int onStartCommand(Intent i,int flags,int startId){
         if(i!=null&&"stop".equals(i.getAction())){stopSelf();return START_NOT_STICKY;}
         if(i==null||active)return START_NOT_STICKY;
-        control=i.getStringExtra("control");withAudio=Build.VERSION.SDK_INT>=29&&i.getBooleanExtra("audio",false);int quality=i.getIntExtra("quality",1080);String mode=i.getStringExtra("mode");turbo=true;videoOnly="videoonly".equals(mode)&&!withAudio;hybrid=turbo||"hybrid".equals(mode);alpha=hybrid||"alpha".equals(mode);liveHint=alpha||"live".equals(mode);receiverLead=Math.max(0,Math.min(180,i.getIntExtra("receiverLead",60)));ultra=liveHint||"ultra".equals(mode);smooth=ultra||"smooth".equals(mode);direct=smooth||"direct".equals(mode);fast=!"stable".equals(mode);fill=i.getBooleanExtra("fill",false);segmentUs=smooth?1000000:fast?250000:750000;
+        control=i.getStringExtra("control");withAudio=Build.VERSION.SDK_INT>=29&&i.getBooleanExtra("audio",false);int quality=i.getIntExtra("quality",1080);String mode=i.getStringExtra("mode");turbo=true;videoOnly=("videoonly".equals(mode)||"videoonly-longgop".equals(mode))&&!withAudio;gopSeconds=videoOnly&&"videoonly-longgop".equals(mode)?2:1;hybrid=turbo||"hybrid".equals(mode);alpha=hybrid||"alpha".equals(mode);liveHint=alpha||"live".equals(mode);receiverLead=Math.max(0,Math.min(180,i.getIntExtra("receiverLead",0)));ultra=liveHint||"ultra".equals(mode);smooth=ultra||"smooth".equals(mode);direct=smooth||"direct".equals(mode);fast=!"stable".equals(mode);fill=i.getBooleanExtra("fill",false);segmentUs=smooth?1000000:fast?250000:750000;
         requestedFps=i.getIntExtra("fps",smooth?25:20);requestedMbps=i.getIntExtra("mbps",0);adaptive=smooth&&i.getBooleanExtra("adaptive",false);
         Intent data=i.getParcelableExtra("data");int result=i.getIntExtra("result",Activity.RESULT_CANCELED);
         NotificationManager nm=getSystemService(NotificationManager.class);nm.createNotificationChannel(new NotificationChannel("cast","Screen casting",NotificationManager.IMPORTANCE_LOW));
@@ -97,7 +97,7 @@ public final class CastService extends Service {
                 if(ec.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR))fmt.setInteger(MediaFormat.KEY_BITRATE_MODE,MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
                 server.setTransportRate(transportRate(activeBitrate));
             }
-            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1);fmt.setInteger(MediaFormat.KEY_PROFILE,MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
+            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,gopSeconds);fmt.setInteger(MediaFormat.KEY_PROFILE,MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
             if(alpha){for(MediaCodecInfo.CodecProfileLevel pl:caps.profileLevels){if(pl.profile==MediaCodecInfo.CodecProfileLevel.AVCProfileConstrainedBaseline){fmt.setInteger(MediaFormat.KEY_PROFILE,pl.profile);break;}}}
             if(Build.VERSION.SDK_INT>=29)fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES,0);
             if(ultra){
@@ -113,7 +113,7 @@ public final class CastService extends Service {
                 MediaFormat fallback=MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC,w,h);
                 fallback.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
                 fallback.setInteger(MediaFormat.KEY_BIT_RATE,activeBitrate);fallback.setInteger(MediaFormat.KEY_FRAME_RATE,activeFps);
-                fallback.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1);fallback.setInteger(MediaFormat.KEY_PROFILE,MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
+                fallback.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,gopSeconds);fallback.setInteger(MediaFormat.KEY_PROFILE,MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
                 if(ecSupportsCbr(caps))fallback.setInteger(MediaFormat.KEY_BITRATE_MODE,MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
                 if(Build.VERSION.SDK_INT>=29)fallback.setInteger(MediaFormat.KEY_MAX_B_FRAMES,0);
                 video.configure(fallback,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);
@@ -151,7 +151,7 @@ public final class CastService extends Service {
                         double measured=framesSinceReport*1e9/(now-lastDiagnosticNs);
                         if(adaptive)adjustBitrate(measured);
                         encoderMs=ageCount==0?-1:ageSumUs/ageCount/1000;senderMs=server.senderMs();queueMs=server.queueMs();
-                        status=(videoOnly?"Turbo video-only":turbo?"AlphaSAT Turbo":hybrid?"AlphaSAT Hybrid":alpha?"AlphaSAT optimized":liveHint?"DLNA live":ultra?"Direct ultra":smooth?"Direct smooth":direct?"Direct original":"HLS")+" · "+w+" × "+h+" · "+String.format(java.util.Locale.US,"%.1f / %d fps · %.1f Mbps",measured,activeFps,activeBitrate/1e6)+(activeFps<requestedFps?" (requested "+requestedFps+")":"")+" · max frame gap "+maxGapMs+" ms · peak encode "+maxEncoderAgeUs/1000+" ms · max IDR "+maxKeyframeBytes/1024+" KiB · "+server.diagnostics()+(alpha?" · "+avcInfo+" · PCR margin "+receiverLead+" ms · TS "+String.format(java.util.Locale.US,"%.2f Mbps",transportRate(activeBitrate)/1e6):"");
+                        status=(videoOnly?"Turbo video-only":turbo?"AlphaSAT Turbo":hybrid?"AlphaSAT Hybrid":alpha?"AlphaSAT optimized":liveHint?"DLNA live":ultra?"Direct ultra":smooth?"Direct smooth":direct?"Direct original":"HLS")+" · "+w+" × "+h+" · "+String.format(java.util.Locale.US,"%.1f / %d fps · %.1f Mbps",measured,activeFps,activeBitrate/1e6)+(activeFps<requestedFps?" (requested "+requestedFps+")":"")+" · max frame gap "+maxGapMs+" ms · peak encode "+maxEncoderAgeUs/1000+" ms · max IDR "+maxKeyframeBytes/1024+" KiB · GOP "+gopSeconds+" s · "+server.diagnostics()+(alpha?" · "+avcInfo+" · PCR margin "+receiverLead+" ms · TS "+String.format(java.util.Locale.US,"%.2f Mbps",transportRate(activeBitrate)/1e6):"");
                     }
                     lastDiagnosticNs=now;framesSinceReport=0;maxGapMs=0;ageSumUs=0;ageCount=0;
                 }
