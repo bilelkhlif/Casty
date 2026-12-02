@@ -25,6 +25,10 @@ import java.io.InputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import org.json.JSONArray;
+import org.json.JSONObject;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Isolated web browser. No native JavaScript bridge is exposed to remote pages. */
 public class DelayBrowserActivity extends Activity {
@@ -35,9 +39,18 @@ public class DelayBrowserActivity extends Activity {
     private final ArrayList<Tab> tabs=new ArrayList<>();
     private Tab selected;
     private static final int MAX_TABS=8;
+    private static final String SESSION_KEY="normalTabsV1";
+    // CookieManager.flush may perform disk I/O; coalesce requests off the UI thread.
+    private static final ExecutorService COOKIE_IO=Executors.newSingleThreadExecutor();
+    private static final AtomicBoolean cookieFlushRunning=new AtomicBoolean(),cookieFlushPending=new AtomicBoolean();
+    private boolean restoring,foreground;
+    private String lastSnapshot="";
+    private long lastCookieFlush;
+    private final Runnable saveLater=()->saveSession();
     protected boolean privateMode(){return false;}
     private static final class Tab {
         WebView view; boolean loaded; volatile String host=""; final AtomicInteger blocked=new AtomicInteger();
+        String url="",title="",deferredUrl="";
     }
     private FrameLayout root,fullscreen;
     private LinearLayout layout,top,tools;
@@ -61,9 +74,9 @@ public class DelayBrowserActivity extends Activity {
     private boolean alive=true;
     private final Runnable poll=new Runnable(){public void run(){
         if(!alive)return;
-        refreshChrome();
+        if(foreground){refreshChrome();saveSession();if(!privateMode()&&android.os.SystemClock.elapsedRealtime()-lastCookieFlush>=15000)flushCookies();}
         final Tab current=selected;
-        if(current!=null&&current.loaded&&web!=null&&delayMs>0)web.evaluateJavascript(
+        if(foreground&&current!=null&&current.loaded&&web!=null&&delayMs>0)web.evaluateJavascript(
             "typeof window.__castyAudioStatus==='function'?window.__castyAudioStatus():'Audio delay unavailable on this page'",
             value->{if(!alive||selected!=current)return;try{status.setText(new JSONArray("["+value+"]").optString(0,"Audio delay unavailable"));}catch(Exception ignored){}});
         handler.postDelayed(this,2500);
@@ -74,6 +87,7 @@ public class DelayBrowserActivity extends Activity {
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE|WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         delayMs=Math.max(0,Math.min(3000,getPreferences(MODE_PRIVATE).getInt("delayMs",1340)));
         blockAds=getPreferences(MODE_PRIVATE).getBoolean("blockAds",true);
+        CookieManager.getInstance().setAcceptCookie(true);
         if(!privateMode())try{JSONArray savedMarks=new JSONArray(getPreferences(MODE_PRIVATE).getString("bookmarks","[]"));for(int i=0;i<savedMarks.length();i++){String url=savedMarks.optString(i);if(isWeb(Uri.parse(url)))bookmarks.add(url);}}catch(Exception ignored){}
         getWindow().setStatusBarColor(privateMode()?0xff29213c:BG);getWindow().setNavigationBarColor(BG);
         try(InputStream in=getAssets().open("delay-browser.js");ByteArrayOutputStream out=new ByteArrayOutputStream()){
@@ -110,7 +124,7 @@ public class DelayBrowserActivity extends Activity {
         tools.addView(tabButton,new LinearLayout.LayoutParams(dp(40),dp(48)));
         tools.addView(menu,new LinearLayout.LayoutParams(dp(40),dp(48)));
         pages=new FrameLayout(this);layout.addView(pages,new LinearLayout.LayoutParams(-1,0,1));layout.addView(tools);root.addView(layout,new FrameLayout.LayoutParams(-1,-1));setContentView(root);
-        newTab();handler.postDelayed(poll,2500);
+        if(privateMode()||!restoreSession())newTab();handler.postDelayed(poll,2500);
     }
     private WebView createPage(final Tab tab){
         final WebView page=new WebView(this);tab.view=page;
@@ -131,6 +145,7 @@ public class DelayBrowserActivity extends Activity {
         });
         WebSettings settings=page.getSettings();
         if(privateMode()){settings.setCacheMode(WebSettings.LOAD_NO_CACHE);settings.setSaveFormData(false);CookieManager.getInstance().setAcceptThirdPartyCookies(page,false);}
+        else CookieManager.getInstance().setAcceptThirdPartyCookies(page,true); // Login compatibility in normal mode only.
         settings.setJavaScriptEnabled(true);settings.setDomStorageEnabled(true);settings.setMediaPlaybackRequiresUserGesture(true);
         settings.setAllowFileAccess(false);settings.setAllowContentAccess(false);settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setSafeBrowsingEnabled(true);settings.setSupportMultipleWindows(false);settings.setJavaScriptCanOpenWindowsAutomatically(false);
@@ -140,14 +155,16 @@ public class DelayBrowserActivity extends Activity {
                 if(blockAds&&!req.isForMainFrame()&&isAdHost(req.getUrl().getHost(),tab.host)){tab.blocked.incrementAndGet();return new WebResourceResponse("text/plain","UTF-8",new ByteArrayInputStream(new byte[0]));}
                 return null;
             }
-            @Override public void onPageStarted(WebView view,String url,android.graphics.Bitmap icon){tab.loaded=false;String host=Uri.parse(url).getHost();tab.host=host==null?"":host;tab.blocked.set(0);if(selected==tab){inputTap++;status.setText("Loading…");refreshChrome();}}
+            @Override public void onPageStarted(WebView view,String url,android.graphics.Bitmap icon){tab.loaded=false;rememberUrl(tab,url);String host=Uri.parse(url).getHost();tab.host=host==null?"":host;tab.blocked.set(0);if(selected==tab){inputTap++;status.setText("Loading…");refreshChrome();}}
+            @Override public void doUpdateVisitedHistory(WebView view,String url,boolean reload){if(alive&&tabs.contains(tab))rememberUrl(tab,url);}
             @Override public void onPageFinished(WebView view,String url){
                 if(!alive||!tabs.contains(tab))return;
                 if(!isWeb(Uri.parse(url))){if(selected==tab)refreshChrome();return;}
-                tab.loaded=true;installDelay(tab);if(selected==tab){if(!address.hasFocus())address.setText(url);refreshChrome();}else pausePage(tab);
+                tab.loaded=true;rememberUrl(tab,view.getUrl());tab.title=view.getTitle()==null?"":view.getTitle();scheduleSave();flushCookies();installDelay(tab);if(selected==tab){if(!address.hasFocus())address.setText(url);refreshChrome();}else pausePage(tab);
             }
         });
         page.setWebChromeClient(new WebChromeClient(){
+            @Override public void onReceivedTitle(WebView v,String title){if(!alive||!tabs.contains(tab))return;tab.title=title==null?"":title;scheduleSave();}
             @Override public void onProgressChanged(WebView v,int value){if(selected!=tab)return;((ProgressBar)progress).setProgress(value);progress.setVisibility(value<100?View.VISIBLE:View.GONE);refreshChrome();}
             @Override public void onPermissionRequest(PermissionRequest req){req.deny();}
             @Override public void onShowCustomView(View view,CustomViewCallback callback){
@@ -160,10 +177,79 @@ public class DelayBrowserActivity extends Activity {
         });
         return page;
     }
+    private void rememberUrl(Tab tab,String url){
+        if(!alive||!tabs.contains(tab)||!tab.deferredUrl.isEmpty())return;
+        if(url==null)return;
+        if(isWeb(Uri.parse(url)))tab.url=url;
+        else if(url.startsWith("data:")||url.equals("about:blank"))tab.url="";
+        scheduleSave();
+    }
+    private void scheduleSave(){
+        if(privateMode()||restoring||!alive)return;
+        handler.removeCallbacks(saveLater);handler.postDelayed(saveLater,250);
+    }
+    private void saveSession(){
+        if(privateMode()||restoring||!alive||tabs.isEmpty())return;
+        try{
+            JSONArray list=new JSONArray();
+            for(Tab tab:tabs)list.put(new JSONObject().put("url",tab.url).put("title",tab.title));
+            String snapshot=new JSONObject().put("tabs",list).put("selected",Math.max(0,tabs.indexOf(selected))).toString();
+            if(!snapshot.equals(lastSnapshot)){
+                getPreferences(MODE_PRIVATE).edit().putString(SESSION_KEY,snapshot).apply();
+                lastSnapshot=snapshot;
+            }
+        }catch(org.json.JSONException ignored){}
+    }
+    private boolean restoreSession(){
+        if(privateMode())return false;
+        String saved=getPreferences(MODE_PRIVATE).getString(SESSION_KEY,"");
+        if(saved.isEmpty())return false;
+        restoring=true;
+        try{
+            JSONObject session=new JSONObject(saved);
+            JSONArray list=session.getJSONArray("tabs");
+            for(int i=0;i<Math.min(MAX_TABS,list.length());i++){
+                JSONObject item=list.optJSONObject(i);if(item==null)continue;
+                Tab tab=new Tab();String url=item.optString("url","");
+                if(isWeb(Uri.parse(url)))tab.url=tab.deferredUrl=url;
+                tab.title=item.optString("title","");
+                tabs.add(tab);createPage(tab);pages.addView(tab.view,new FrameLayout.LayoutParams(-1,-1));tab.view.setVisibility(View.GONE);tab.view.onPause();
+            }
+            if(tabs.isEmpty())return false;
+            selectTab(tabs.get(Math.max(0,Math.min(tabs.size()-1,session.optInt("selected",0)))));
+            return true;
+        }catch(Exception e){
+            for(Tab tab:tabs){if(tab.view!=null){pages.removeView(tab.view);tab.view.destroy();}}
+            tabs.clear();selected=null;web=null;return false;
+        }finally{restoring=false;}
+    }
+    private void flushCookies(){
+        if(privateMode())return;
+        lastCookieFlush=android.os.SystemClock.elapsedRealtime();
+        cookieFlushPending.set(true);
+        if(!cookieFlushRunning.compareAndSet(false,true))return;
+        COOKIE_IO.execute(()->{
+            do{
+                cookieFlushPending.set(false);
+                try{CookieManager.getInstance().flush();}catch(Exception ignored){}
+            }while(cookieFlushPending.get());
+            cookieFlushRunning.set(false);
+            // Avoid losing a request arriving just as the worker exits.
+            if(cookieFlushPending.get())handler.post(()->flushCookies());
+        });
+    }
+    private void returnToCasty(){
+        if(privateMode()){finish();return;}
+        if(fullscreen!=null)leaveFullscreen();
+        if(immersive)exitImmersive();
+        saveSession();flushCookies();
+        Intent intent=new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+        startActivity(intent);
+    }
     private void newTab(){
         if(tabs.size()>=MAX_TABS){Toast.makeText(this,"Close a tab first (8-tab limit)",Toast.LENGTH_SHORT).show();return;}
         Tab tab=new Tab();tabs.add(tab);createPage(tab);pages.addView(tab.view,new FrameLayout.LayoutParams(-1,-1));tab.view.setVisibility(View.GONE);
-        selectTab(tab);home();
+        selectTab(tab);saveSession();
     }
     private void pausePage(Tab tab){
         if(tab==null||tab.view==null)return;
@@ -179,10 +265,14 @@ public class DelayBrowserActivity extends Activity {
         if(ime!=null)ime.hideSoftInputFromWindow(address.getWindowToken(),0);
         if(selected!=null){pausePage(selected);selected.view.setVisibility(View.GONE);}
         selected=tab;web=tab.view;web.setVisibility(View.VISIBLE);web.onResume();web.requestFocus();
-        String url=web.getUrl();address.setText(url!=null&&isWeb(Uri.parse(url))?url:"");
+        address.setText(tab.url);
         status.setText(privateMode()?"Private browsing · audio sync ready":"Audio sync ready · tap to adjust");
         ((ProgressBar)progress).setProgress(web.getProgress());progress.setVisibility(web.getProgress()<100?View.VISIBLE:View.GONE);
         refreshChrome();
+        if(!tab.deferredUrl.isEmpty()){
+            String pending=tab.deferredUrl;tab.deferredUrl="";web.loadUrl(pending);
+        }else if(web.getUrl()==null&&tab.url.isEmpty())home();
+        saveSession();
     }
     private void closeTab(Tab tab){
         if(!tabs.contains(tab))return;
@@ -193,10 +283,12 @@ public class DelayBrowserActivity extends Activity {
         if(tabs.isEmpty()){if(privateMode())finish();else newTab();}
         else if(wasSelected)selectTab(tabs.get(Math.min(index,tabs.size()-1)));
         else refreshChrome();
+        saveSession();
     }
     private String tabTitle(Tab tab){
-        String title=tab.view.getTitle();if(title==null||title.trim().isEmpty())title=tab.view.getUrl();
-        return title==null||title.startsWith("data:")||title.equals("about:blank")?"New tab":title;
+        String title=tab.title;if(title==null||title.trim().isEmpty())title=tab.url;
+        if(title==null||title.trim().isEmpty())title=tab.view.getTitle();
+        return title==null||title.trim().isEmpty()||title.startsWith("data:")||title.equals("about:blank")?"New tab":title;
     }
     private void showTabs(){
         ScrollView scroll=new ScrollView(this);LinearLayout list=new LinearLayout(this);list.setOrientation(LinearLayout.VERTICAL);list.setPadding(dp(12),dp(8),dp(12),dp(8));scroll.addView(list);
@@ -251,7 +343,7 @@ public class DelayBrowserActivity extends Activity {
         Toast.makeText(this,blockAds?"Basic ad blocking on":"Ad blocking off",Toast.LENGTH_SHORT).show();if(selected!=null&&selected.loaded)web.reload();
     }
     private void home(){
-        selected.loaded=false;inputTap++;address.setText("");web.requestFocus();status.setText("Audio sync ready · tap to adjust");
+        selected.loaded=false;selected.url="";selected.title="";selected.deferredUrl="";saveSession();inputTap++;address.setText("");web.requestFocus();status.setText("Audio sync ready · tap to adjust");
         web.loadDataWithBaseURL(null,"<html><meta name='viewport' content='width=device-width,initial-scale=1'><style>body{margin:0;background:#101521;color:#eef4ff;font:16px system-ui,sans-serif}main{max-width:420px;margin:auto;padding:54px 24px;text-align:center}h1{font-size:34px;margin:12px 0}p{color:#aebdd2;line-height:1.55}small{color:#a5c9ff}a{display:inline-block;color:#eef4ff;background:#1b2536;border-radius:16px;text-decoration:none;padding:16px 20px;margin:6px}</style><main><small>"+(privateMode()?"CASTY PRIVATE":"CASTY BROWSER")+"</small><h1>"+(privateMode()?"Private browsing":"Watch. Cast. Sync.")+"</h1><p>Search above or open a website. Your audio delay stays ready while you watch.</p><a href='https://www.google.com/'>Google</a><a href='https://duckduckgo.com/'>DuckDuckGo</a><p><small>Audio delay and ad blocking are controlled from the toolbar.</small></p></main></html>","text/html","UTF-8",null);
     }
     private void showMenu(View anchor){
@@ -271,7 +363,7 @@ public class DelayBrowserActivity extends Activity {
             case 4:toggleAds();break;
             case 5:enterImmersive();break;
             case 6:chooseDelay();break;
-            case 7:finish();break;
+            case 7:returnToCasty();break;
             case 8:newTab();break;
             case 9:if(privateMode())finish();else openPrivate();break;
             default:return false;
@@ -299,7 +391,7 @@ public class DelayBrowserActivity extends Activity {
         }
         if(!isWeb(uri))return;
         InputMethodManager keyboard=(InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);if(keyboard!=null)keyboard.hideSoftInputFromWindow(address.getWindowToken(),0);
-        inputTap++;address.setText(uri.toString());web.requestFocus();web.loadUrl(uri.toString());
+        inputTap++;selected.url=uri.toString();selected.title="";selected.deferredUrl="";saveSession();address.setText(uri.toString());web.requestFocus();web.loadUrl(uri.toString());
     }
     private void installDelay(Tab tab){
         if(tab==null||!tab.loaded)return;
@@ -334,8 +426,9 @@ public class DelayBrowserActivity extends Activity {
         if(immersive)enterImmersive();else getWindow().getDecorView().setSystemUiVisibility(0);
         WebChromeClient.CustomViewCallback callback=fullCallback;fullCallback=null;if(callback!=null)callback.onCustomViewHidden();
     }
-    @Override public void onBackPressed(){if(fullscreen!=null)leaveFullscreen();else if(immersive)exitImmersive();else if(web.canGoBack())web.goBack();else finish();}
-    @Override protected void onPause(){super.onPause();inputTap++;if(selected!=null)pausePage(selected);}
-    @Override protected void onResume(){super.onResume();if(web!=null)web.onResume();}
-    @Override protected void onDestroy(){alive=false;handler.removeCallbacksAndMessages(null);leaveFullscreen();for(Tab tab:new ArrayList<>(tabs)){pages.removeView(tab.view);tab.view.stopLoading();tab.view.destroy();tab.view=null;}tabs.clear();selected=null;web=null;super.onDestroy();}
+    @Override public void onBackPressed(){if(fullscreen!=null)leaveFullscreen();else if(immersive)exitImmersive();else if(web!=null&&web.canGoBack())web.goBack();else returnToCasty();}
+    @Override protected void onPause(){super.onPause();foreground=false;inputTap++;saveSession();flushCookies();if(selected!=null)pausePage(selected);}
+    @Override protected void onResume(){super.onResume();foreground=true;if(web!=null)web.onResume();refreshChrome();}
+    @Override protected void onStop(){saveSession();flushCookies();super.onStop();}
+    @Override protected void onDestroy(){saveSession();flushCookies();alive=false;handler.removeCallbacksAndMessages(null);leaveFullscreen();for(Tab tab:new ArrayList<>(tabs)){pages.removeView(tab.view);tab.view.stopLoading();tab.view.destroy();tab.view=null;}tabs.clear();selected=null;web=null;super.onDestroy();}
 }

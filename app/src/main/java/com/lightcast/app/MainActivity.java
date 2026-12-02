@@ -53,6 +53,8 @@ public class MainActivity extends Activity {
         i.putExtra("result",result).putExtra("data",data).putExtra("control",pendingControl).putExtra("quality",pendingQuality).putExtra("audio",pendingAudio).putExtra("mode",pendingMode).putExtra("fill",pendingFill).putExtra("fps",pendingFps).putExtra("mbps",pendingMbps).putExtra("adaptive",pendingAdaptive).putExtra("receiverLead",pendingLead);
         try{startingUntil=android.os.SystemClock.elapsedRealtime()+5000;startForegroundService(i);}catch(Exception e){startingUntil=0;CastService.status="Cannot start capture: "+e.getMessage();}
     }
+    // Main may have the retained browser beneath it; Back should leave Casty, not reopen it.
+    @Override public void onBackPressed(){moveTaskToBack(true);}
     final class Bridge {
         @JavascriptInterface public String state(){
             try{if(CastService.running)startingUntil=0;return new JSONObject().put("connecting",capturePending||android.os.SystemClock.elapsedRealtime()<startingUntil).put("devices",devices).put("scanning",scanning).put("running",CastService.running).put("internalAudioSupported",android.os.Build.VERSION.SDK_INT>=29).put("encoderMs",CastService.encoderMs).put("senderMs",CastService.senderMs).put("queueMs",CastService.queueMs).put("status",CastService.status).toString();}
@@ -77,7 +79,7 @@ public class MainActivity extends Activity {
             runOnUiThread(()->{if(capturePending||CastService.running||android.os.SystemClock.elapsedRealtime()<startingUntil)return;capturePending=true;CastService.status="Waiting for screen-sharing permission...";pendingControl=control;pendingQuality=quality==480||quality==720?quality:1080;pendingFps=(fps==20||fps==25||fps==30||fps==50||fps==60)?fps:30;pendingMbps=Math.max(0,Math.min(8,mbps));pendingAdaptive=adaptive;pendingLead=receiverLead==0?0:60;pendingAudio=audio&&android.os.Build.VERSION.SDK_INT>=29;pendingMode=mode;pendingFill=fill;
                 if(pendingAudio&&checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},AUDIO);else askCapture();});
         }
-        @JavascriptInterface public void openBrowser(){runOnUiThread(()->startActivity(new Intent(MainActivity.this,DelayBrowserActivity.class)));}
+        @JavascriptInterface public void openBrowser(){runOnUiThread(()->startActivity(new Intent(MainActivity.this,DelayBrowserActivity.class).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)));}
         @JavascriptInterface public void syncPlayer(){runOnUiThread(()->{if(CastService.running)startActivity(new Intent(MainActivity.this,SyncPlayerActivity.class));else CastService.status="Start mirroring before opening the sync player.";});}
         @JavascriptInterface public void stop(){runOnUiThread(()->{startingUntil=0;stopService(new Intent(MainActivity.this,CastService.class));});}
     }
